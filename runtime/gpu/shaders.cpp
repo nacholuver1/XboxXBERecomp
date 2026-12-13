@@ -405,6 +405,15 @@ bool SignedBump(const PixelKey& k, uint32_t n) {
     return ((k.colorsign >> (n * 4)) & 0xC) == 0xC && t.kind == kTex2D && !t.shadow && !(t.flags & (kTexWide | kTexUpscale));
 }
 
+// stage n holds the game's own 8 bit texels read with a bilinear or trilinear sampler (kTexBumpBase, set by the backend from
+// the stage's sampler state), as a programmable bump env stage (modes 6 and 7) reads them as du dv. The boost lens' bump map is one with
+// no COLORSIGN set: its texels are two's complement bytes, and decoding them after the bilinear filter (sbyte on a filtered
+// unorm sample) blends -1 and +1 neighbours through the 128 wrap, a full-scale offset that drags dark sea into the lens
+bool PlainBumpMap(const PixelKey& k, uint32_t n) {
+    const TexInfo& t = k.tex[n];
+    return t.kind == kTex2D && !t.shadow && (t.flags & kTexBumpBase) && !(t.flags & (kTexWide | kTexUpscale | kTexTarget));
+}
+
 // texture shader stage i, per its mode
 std::string TexFetch(const PixelKey& k, int i) {
     uint32_t mode = (k.tex_modes >> (i * 5)) & 0x1F;
@@ -457,8 +466,10 @@ std::string TexFetch(const PixelKey& k, int i) {
             return s;
         case 6:
         case 7:  // bump env map: signed du dv through the 2x2 matrix, 7 scales by luminance
-            if (SignedBump(k, in) && ((k.tex_modes >> (in * 5)) & 0x1F) == 1)
+            if (((k.tex_modes >> (in * 5)) & 0x1F) == 1 && SignedBump(k, in))
                 s = F("float2 duv%d = sbump(tex%u, smp%u, %s);\n", i, in, in, TexUv(k.tex[in], int(in), F("tc%u.xy / tc%u.w", in, in)).c_str());
+            else if (((k.tex_modes >> (in * 5)) & 0x1F) == 1 && PlainBumpMap(k, in))
+                s = F("float2 duv%d = sbumpt(tex%u, smp%u, %s);\n", i, in, in, TexUv(k.tex[in], int(in), F("tc%u.xy / tc%u.w", in, in)).c_str());
             else
                 s = F("float2 duv%d = sbyte(t%u.bgr, 0, 256, 127).xy;\n", i, in);
             s += put(sample2(F("%s.xy + float2(dot(bumpmat[%d].xz, duv%d), dot(bumpmat[%d].yw, duv%d))", q, i, i, i, i)));
@@ -487,7 +498,7 @@ std::string TexFetch(const PixelKey& k, int i) {
 const char* kPsSbyte = R"(
 // unorm to byte b, less lo under 128 or hi from 128, over d
 float3 sbyte(float3 u, float lo, float hi, float d) { float3 b = u * 255; return (b - (b >= 128 ? hi : lo)) / d; }
-float4 signedbytes(float4 u) { float4 b = u * 255; return (b - (b >= 128 ? 256 : 0)) / 127; }
+float4 signedbytes(float4 u) { float4 b = round(u * 255); return (b - (b >= 128 ? 256 : 0)) / 127; }
 // du dv (blue, green) of a bump map with signed channels (D3DTSS_COLORSIGN): the console converts each texel to signed
 // before it filters, so -1 and +1 neighbours blend to 0 instead of to the 128 wrap; bilinear over the base level
 float2 sbump(Texture2D t, SamplerState s, float2 uv) {
@@ -497,6 +508,26 @@ float2 sbump(Texture2D t, SamplerState s, float2 uv) {
     float4 b = signedbytes(t.GatherBlue(s, uv)), g = signedbytes(t.GatherGreen(s, uv));
     float2 top = lerp(float2(b.w, g.w), float2(b.z, g.z), f.x), bottom = lerp(float2(b.x, g.x), float2(b.y, g.y), f.x);
     return lerp(top, bottom, f.y);
+}
+// du dv of a bump map whose texels are two's complement bytes, filtered the way the console does it with a trilinear sampler:
+// every texel is made signed first, then blended bilinear in each of the two mip levels the sampler would pick and between
+// them. Taps are SampleLevel at exact texel centres, so the stage's address modes still decide the edges and the filter
+// type does not matter; the level comes from the sampler's own clamped LOD (a sampler without mips gives 0)
+float2 sbumpt_level(Texture2D t, SamplerState s, float2 uv, float level) {
+    float w, h, n;
+    t.GetDimensions(uint(level), w, h, n);
+    float2 size = float2(w, h), p = uv * size - 0.5, f = frac(p), c = (floor(p) + 0.5) / size, e = 1 / size;
+    float4 a = signedbytes(t.SampleLevel(s, c, level)), b = signedbytes(t.SampleLevel(s, c + float2(e.x, 0), level));
+    float4 g = signedbytes(t.SampleLevel(s, c + float2(0, e.y), level)), r = signedbytes(t.SampleLevel(s, c + e, level));
+    float2 top = lerp(a.zy, b.zy, f.x), bottom = lerp(g.zy, r.zy, f.x);
+    return lerp(top, bottom, f.y);
+}
+float2 sbumpt(Texture2D t, SamplerState s, float2 uv) {
+    float w, h, n;
+    t.GetDimensions(0, w, h, n);
+    float lod = clamp(t.CalculateLevelOfDetail(s, uv), 0, n - 1), l0 = floor(lod);
+    float2 d0 = sbumpt_level(t, s, uv, l0);
+    return lod > l0 ? lerp(d0, sbumpt_level(t, s, uv, min(l0 + 1, n - 1)), lod - l0) : d0;
 }
 )";
 const char* kPsTail = R"(// a texel of a video frame, deinterlaced: a row that differs from both its neighbours the same way is a comb from
@@ -678,6 +709,7 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]) {
     std::memset(&k, 0, sizeof(k));
     for (int i = 0; i < 4; i++) {
         k.tex[i] = tex[i];
+        k.tex[i].flags &= uint8_t(~kTexBumpBase);  // only a bump env input keeps it (below): the shader text depends on it there alone
         if (s.tss[size_t(i)][kTssAlphaKill] == 4) k.alphakill |= 1u << i;  // D3DTALPHAKILL_ENABLE
         k.colorsign |= (s.tss[size_t(i)][kTssColorSign] >> 28) << (i * 4);
     }
@@ -710,6 +742,13 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]) {
         k.dot_mapping = d[55];
         k.input_texture = d[56];
         k.compare_mode = d[42];
+        for (int i = 1; i < 4; i++) {
+            uint32_t m = (k.tex_modes >> (i * 5)) & 0x1F;
+            uint32_t in = i == 1 ? 0 : i == 2 ? (k.input_texture >> 16) & 0xF : (k.input_texture >> 20) & 0xF;
+            // only where TexFetch emits sbumpt: stage `in` is a plain 2D read (mode 1) that SignedBump does not take first
+            if ((m == 6 || m == 7) && in < 4 && ((k.tex_modes >> (in * 5)) & 0x1F) == 1 && !SignedBump(k, in))
+                k.tex[in].flags |= tex[in].flags & kTexBumpBase;
+        }
         return k;
     }
     // the console's stages divide by q; a vertex program's q is its own

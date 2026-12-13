@@ -2113,6 +2113,18 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
     const Tex& drawn = movie ? *movie : tx.swap ? *tx.swap : tx;
     FillTextureView(drawn, d, stages.sv[stage]);
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
+    // a bump env stage reading these texels may decode du dv per texel before it blends them (sbumpt): only the game's own
+    // 8 bit texels (no pack image, no movie frame), bilinear min and mag, mips off or linear (the shader reproduces trilinear
+    // itself; point mips are left alone), base level 0, no bias. XBE_OLD_BUMP=1 is a test switch for the old decode.
+    static const bool old_bump = std::getenv("XBE_OLD_BUMP") != nullptr;
+    const auto& tss = s.tss[size_t(stage)];
+    constexpr uint32_t kBilinear = 2;  // D3DTEXF_LINEAR (kTexfLinear is declared below)
+    const bool bytes8 = d.format == 0x06 || d.format == 0x12 || d.format == 0x3A || d.format == 0x3B || d.format == 0x3C ||
+                        d.format == 0x3F || d.format == 0x40 || d.format == 0x41;  // 8 bit channels, kept as they are
+    if (!old_bump && !movie && !tx.swap && bytes8 && tss[kTssMinFilter] == kBilinear && tss[kTssMagFilter] == kBilinear &&
+        (tss[kTssMipFilter] == 0 || tss[kTssMipFilter] == kBilinear) && tss[kTssMaxMipLevel] == 0 &&
+        Bits(tss[kTssMipLodBias]) == 0.0f)
+        info.flags |= kTexBumpBase;
     if (ext_) ext_->Sampled(d, nullptr, tx.flags, info);
     return drawn.res.Get();
 }
@@ -2757,9 +2769,11 @@ void D3D12Backend::CaptureTextures(const State& s, const DrawTextures& stages) {
         TextureDesc d;
         if (!s.textures[size_t(i)] || !Describe(s.textures[size_t(i)], d)) continue;
         bool tg = targets_.count(SizedTargetKey(d.data, Format(d.format).depth, d.width, d.height));
-        fprintf(cap_, " | t%d %08X fmt %X %ux%u%s%s addr %u/%u border %08X", i, d.data, d.format, d.width, d.height,
-                tg ? " target" : "", res ? "" : " unbound", s.tss[size_t(i)][kTssAddressU], s.tss[size_t(i)][kTssAddressV],
-                s.tss[size_t(i)][kTssBorderColor]);
+        fprintf(cap_, " | t%d %08X fmt %X %ux%u%s%s addr %u/%u border %08X filt %u/%u/%u maxmip %u flags %02X", i, d.data, d.format,
+                d.width, d.height, tg ? " target" : "", res ? "" : " unbound", s.tss[size_t(i)][kTssAddressU],
+                s.tss[size_t(i)][kTssAddressV], s.tss[size_t(i)][kTssBorderColor], s.tss[size_t(i)][kTssMinFilter],
+                s.tss[size_t(i)][kTssMagFilter], s.tss[size_t(i)][kTssMipFilter], s.tss[size_t(i)][kTssMaxMipLevel],
+                stages.info[i].flags);
         if (res && !tg && stages.info[i].kind == kTex2D && cap_seen_.insert(d.data).second) {
             cap_tex_.push_back({res, stages.sv[i].Format, d.data, d.width, d.height});
         }
