@@ -8,6 +8,7 @@
 // saves an earlier build wrote (the original folder is copied away first).
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -27,6 +28,7 @@ constexpr uint32_t kCertPointer = 0x10118;  // XBE header: address of the certif
 constexpr uint32_t kSigKeyOffset = 0xC0;
 constexpr uint32_t kAltKeysOffset = 0xD0;
 uint8_t g_key[16] = {};
+uint32_t g_title_id = 0;  // the running title: only its saves are migrated
 bool g_have_key = false;
 
 bool IsZero(const uint8_t* p, size_t n) {
@@ -53,6 +55,7 @@ bool Matches(const std::vector<uint8_t>& d, const uint8_t* key) {
 void InitSignatureKeys() {
     uint32_t cert = R32(kCertPointer);
     if (!cert) return;
+    g_title_id = R32(cert + 8);  // certificate: title id
     std::memcpy(g_key, HostPtr(cert + kSigKeyOffset), 16);
     g_have_key = !IsZero(g_key, 16);
     if (!g_have_key) return;  // an XBE without a key: leave the exports zero as before
@@ -68,13 +71,19 @@ void MigrateSaveSignatures(const std::string& data_dir) {
     const uint8_t zero[16] = {};
     fs::path backup;
     int fixed = 0, kept = 0;
-    for (auto& title : fs::directory_iterator(udata, ec)) {
-        if (!title.is_directory(ec)) continue;
-        for (auto& save : fs::directory_iterator(title.path(), ec)) {
+    char title_dir[16];
+    std::snprintf(title_dir, sizeof title_dir, "%08x", g_title_id);
+    fs::path title_path = udata / title_dir;  // not other titles' saves
+    if (!fs::is_directory(title_path, ec)) return;
+    struct { fs::path path; } title{title_path};
+    {
+        for (fs::directory_iterator it(title.path, ec), end; !ec && it != end; it.increment(ec)) {
+            const fs::directory_entry& save = *it;
             if (!save.is_directory(ec)) continue;
             std::vector<fs::path> todo;
             std::vector<std::vector<uint8_t>> data;
-            for (auto& file : fs::directory_iterator(save.path(), ec)) {
+            for (fs::directory_iterator fit(save.path(), ec), fend; !ec && fit != fend; fit.increment(ec)) {
+                const fs::directory_entry& file = *fit;
                 if (!file.is_regular_file(ec)) continue;
                 std::vector<uint8_t> d;
                 if (!ReadAll(file.path(), d) || d.size() <= 20) continue;
@@ -90,7 +99,7 @@ void MigrateSaveSignatures(const std::string& data_dir) {
                 std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", std::localtime(&t));
                 backup = fs::path(data_dir) / "save-backup" / (std::string("zero-key-signatures-") + stamp);
             }
-            fs::path dst = backup / title.path().filename() / save.path().filename();
+            fs::path dst = backup / title.path.filename() / save.path().filename();
             fs::create_directories(dst, ec);
             fs::copy(save.path(), dst, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
             if (ec) {  // no copy, no change
@@ -102,10 +111,17 @@ void MigrateSaveSignatures(const std::string& data_dir) {
                 crypto::Hmac(g_key, 16, d.data(), d.size() - 20, nullptr, 0, d.data() + d.size() - 20);
                 fs::path tmp = todo[i];
                 tmp += ".tmp";
+                bool wrote;
                 {
                     std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
                     o.write(reinterpret_cast<const char*>(d.data()), std::streamsize(d.size()));
-                    if (!o) { LOGE("saves: could not write %s", tmp.string().c_str()); continue; }
+                    o.close();  // the flush happens here: check it before the save is replaced
+                    wrote = !o.fail();
+                }
+                if (!wrote) {
+                    LOGE("saves: could not write %s", tmp.string().c_str());
+                    fs::remove(tmp, ec);
+                    continue;
                 }
                 fs::rename(tmp, todo[i], ec);
                 if (ec) LOGE("saves: could not replace %s: %s", todo[i].string().c_str(), ec.message().c_str());
