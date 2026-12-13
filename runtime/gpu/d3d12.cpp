@@ -2115,13 +2115,12 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
     // a bump env stage reading these texels may decode du dv per texel before it blends them (sbumpt): only the game's own
     // 8 bit texels (no pack image, no movie frame), bilinear min and mag, mips off or linear (the shader reproduces trilinear
-    // itself; point mips are left alone), base level 0, no bias. XBE_OLD_BUMP=1 is a test switch for the old decode.
-    static const bool old_bump = std::getenv("XBE_OLD_BUMP") != nullptr;
+    // itself; point mips are left alone), base level 0, no bias.
     const auto& tss = s.tss[size_t(stage)];
     constexpr uint32_t kBilinear = 2;  // D3DTEXF_LINEAR (kTexfLinear is declared below)
     const bool bytes8 = d.format == 0x06 || d.format == 0x12 || d.format == 0x3A || d.format == 0x3B || d.format == 0x3C ||
                         d.format == 0x3F || d.format == 0x40 || d.format == 0x41;  // 8 bit channels, kept as they are
-    if (!old_bump && !movie && !tx.swap && bytes8 && tss[kTssMinFilter] == kBilinear && tss[kTssMagFilter] == kBilinear &&
+    if (!movie && !tx.swap && bytes8 && tss[kTssMinFilter] == kBilinear && tss[kTssMagFilter] == kBilinear &&
         (tss[kTssMipFilter] == 0 || tss[kTssMipFilter] == kBilinear) && tss[kTssMaxMipLevel] == 0 &&
         Bits(tss[kTssMipLodBias]) == 0.0f)
         info.flags |= kTexBumpBase;
