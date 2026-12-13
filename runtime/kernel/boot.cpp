@@ -114,6 +114,7 @@ bool Boot(std::vector<uint8_t> xbe, const std::string& xbe_name, const std::stri
     if (app::kGame.loaded) app::kGame.loaded();
 
     InitKernelData();
+    InitSignatureKeys();
     dispatch::Init();
 
     uint32_t missing = 0;
@@ -131,6 +132,7 @@ bool Boot(std::vector<uint8_t> xbe, const std::string& xbe_name, const std::stri
     LOGI("boot: kernel imports resolved, %u missing", missing);
 
     MountDefaults(game_dir, data_dir);
+    MigrateSaveSignatures(data_dir);
 
     // a quick reboot into this title left its launch data page behind
     g_launch_file = data_dir + "/launch.bin";
