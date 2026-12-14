@@ -26,6 +26,12 @@ struct Settings {
     bool fxaa = false;               // FXAA on the presented frame
     bool fsr = true;                 // a frame stretched up to the output: FSR 1 upscaling instead of bilinear
     uint32_t sharpening = 0;         // FSR 1 RCAS on the presented frame, 0 (off) to 100%
+    uint32_t stereo_mode = 0;         // stereoscopic 3D: stereo::Mode (gpu/stereo.h), 0 off
+    uint32_t stereo_separation = 25;  // how far apart the eyes see the horizon: tenths of a percent of the width
+    uint32_t stereo_convergence = 14;  // the distance that lies on the screen, in the title's units
+    bool stereo_auto_convergence = true;  // brought closer while something nearer would stand out of the screen
+    uint32_t stereo_hud_depth = 0;    // the HUD's depth: 0 on the screen, 100 at the horizon
+    bool stereo_swap_eyes = false;
     bool original_aspect = false;    // 4:3 with bars at the sides on any output, the console told of a 4:3 TV
     bool fit_hud = true;             // wider than 4:3: 2D (HUD, menus) keeps its shape and 4:3 layout, centered
     bool upscale_videos = true;      // video frames and stills: bicubic and deinterlaced instead of bilinear
@@ -62,6 +68,7 @@ bool Widescreen();
 // the shape the frame is shown in: 4:3, or on a widescreen output the output's own shape from 16:9 up to 32:9
 // (ultrawide monitors), so a game that widens its view to match fills the screen
 float PresentAspect();
+const char* StereoModeName(uint32_t mode);  // as the settings file has it
 
 std::filesystem::path ExeDir();
 // the game in assets (game_files.cpp): its folder and this executable's xbe, from the extracted files or a disc
