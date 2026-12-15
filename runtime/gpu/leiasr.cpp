@@ -8,6 +8,7 @@
 
 #include <windows.h>
 #include <d3d12.h>
+#include <shlobj.h>
 
 #include <exception>
 #include <filesystem>
@@ -112,21 +113,24 @@ struct Runtime {
     GetDisplayManager displays = nullptr;
 };
 
-// the runtime's folder: the one its installer put on PATH, else where the display makers install it
+#pragma comment(lib, "shell32.lib")
+
+// the runtime's folder: where the display makers install it, in Program Files, before the one its installer put on
+// PATH (a folder anyone may add to)
 std::vector<std::filesystem::path> Candidates() {
     std::vector<std::filesystem::path> dirs;
+    wchar_t* files = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &files))) {
+        for (const wchar_t* sub : {L"Acer\\SpatialLabs\\Platform\\bin", L"LeiaSR\\Platform\\bin",
+                                   L"Simulated Reality\\Platform\\bin", L"Samsung\\Simulated Reality\\Platform\\bin"})
+            dirs.push_back(std::filesystem::path(files) / sub);
+    }
+    CoTaskMemFree(files);
     wchar_t found[MAX_PATH];
     std::vector<wchar_t> path(GetEnvironmentVariableW(L"PATH", nullptr, 0) + 1);
     GetEnvironmentVariableW(L"PATH", path.data(), DWORD(path.size()));
     DWORD n = SearchPathW(path.data(), kWeaverDll, nullptr, MAX_PATH, found, nullptr);
     if (n && n < MAX_PATH) dirs.push_back(std::filesystem::path(found).parent_path());
-    wchar_t files[MAX_PATH];
-    n = GetEnvironmentVariableW(L"ProgramFiles", files, MAX_PATH);
-    if (n && n < MAX_PATH) {
-        for (const wchar_t* sub : {L"Acer\\SpatialLabs\\Platform\\bin", L"LeiaSR\\Platform\\bin",
-                                   L"Simulated Reality\\Platform\\bin", L"Samsung\\Simulated Reality\\Platform\\bin"})
-            dirs.push_back(std::filesystem::path(files) / sub);
-    }
     return dirs;
 }
 

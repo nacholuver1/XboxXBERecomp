@@ -718,6 +718,7 @@ private:
     // sees it, a shadow map, which is the same for both eyes
     int Eyes(const Surface& rt) const { return stereo::g_on && rt.header ? 2 : 1; }
     void DrawEye(const State& s, uint32_t prim, uint32_t count, const Assembled& a);
+    void MakeRightEye(const State& s);
     void CopyEye(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points,
                  float src_kx, float src_ky);
     Target* RightEyeOf(uint32_t data);
@@ -3282,7 +3283,20 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     if (!AssembleDraw(s, prim, start, count, indices, a)) return;
     // past the ring every upload is a buffer of its own: seconds lost on a frame that draws a whole level once
     if (CurrentFrame().used > kUploadSize - kUploadReserve) Submit(true);
+    if (Eyes(s.rt) > 1) MakeRightEye(s);
     for (eye_ = 0; eye_ < Eyes(s.rt); eye_++) DrawEye(s, prim, count, a);
+    eye_ = 0;
+}
+
+// a draw's right-eye targets, made before the left eye draws: one made after would start as the left eye's picture
+// with this draw already in it, and get the draw a second time
+void D3D12Backend::MakeRightEye(const State& s) {
+    bool depth = s.rs[kRsZEnable] || s.rs[kRsStencilEnable];
+    for (int eye = 0; eye < 2; eye++) {
+        eye_ = eye;  // the left eye's first: the right eye's starts as its copy
+        EnsureTarget(s.rt, false);
+        if (depth) EnsureTarget(s.zs, true);
+    }
     eye_ = 0;
 }
 
@@ -4272,7 +4286,13 @@ void D3D12Backend::ProbeNear() {
         near_.fence[slot] = 0;
     }
     auto it = targets_.find(key);
-    if (!key || it == targets_.end()) return;
+    if (!key || it == targets_.end()) {
+        // a frame without a scene (a menu, a loading screen): what was near before is gone, and so are the
+        // measurements still on their way
+        near_.nearest = 0;
+        for (uint64_t& f : near_.fence) f = 0;
+        return;
+    }
     Target& z = it->second;
     Transition(z.res.Get(), z.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     Transition(near_.target.Get(), near_.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
