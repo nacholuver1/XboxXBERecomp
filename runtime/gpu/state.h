@@ -4,6 +4,8 @@
 #include <memory>
 #include <vector>
 
+#include "gpu/stereo.h"
+
 // Everything the title handed to the XDK Direct3D API, as the API defines it. The renderer translates
 // this to D3D12; nothing here models the console's GPU.
 namespace gpu {
@@ -185,6 +187,10 @@ struct State {
     uint32_t light_enable = 0;                         // bit per light
     float ss_offset_x = 0, ss_offset_y = 0;
     float zscale = 16777215.0f;  // depth buffer units per 1.0
+    // the points of the world this frame's 2D was last placed over, a ring; for stereoscopic 3D alone
+    std::array<stereo::Anchor, stereo::kAnchors> anchors{};
+    uint32_t anchor_count = 0;
+    uint32_t anchor_first = 0;  // where the points of the latest placement start
 };
 
 }  // namespace gpu

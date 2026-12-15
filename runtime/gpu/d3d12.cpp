@@ -35,8 +35,10 @@
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/ext.h"
+#include "gpu/leiasr.h"
 #include "gpu/movies.h"
 #include "gpu/shaders.h"
+#include "gpu/stereo.h"
 #include "gpu/texture.h"
 #include "gpu/texturedumper.h"
 #include "gpu/vertex.h"
@@ -60,6 +62,10 @@ constexpr uint32_t kDsvCount = 256;
 constexpr DXGI_FORMAT kBgra = DXGI_FORMAT_B8G8R8A8_UNORM;
 constexpr uint32_t kQueries = 8192;  // occlusion queries in flight, several frames of counted draws
 constexpr uint32_t kNoQuery = ~0u;
+// D3D12Backend::post_: the upscaled frame and its FXAA input, each eye's finished view, both side by side for a weaver
+enum { kPostFrame, kPostFxaa, kPostEye, kPostPair = kPostEye + 2, kPosts };
+constexpr uint32_t kNearView = kRtvCount + kFrames + kPosts;  // NearProbe::target's view
+constexpr uint32_t kRtvHeapSize = kNearView + 1;
 
 // perf diagnostic: where a frame's time goes, logged once a second with diag::Perf
 using PerfClock = std::chrono::steady_clock;
@@ -304,6 +310,38 @@ O vs(uint id : SV_VertexID) {
     return o;
 }
 float psmain(O i) : SV_Depth { return img.SampleLevel(ps, i.uv, 0); }
+)";
+
+// The distance of what is nearest, past the closest few percent of the picture, from the depth buffer: what the stereo
+// convergence has to keep near the screen. c.x / (depth + c.y) is a texel's clip w. Quarter octaves from a quarter up
+const char* kNearHlsl = R"(
+cbuffer B : register(b1) { float4 c; float4 unused; };
+Texture2D<float> img : register(t0);
+static const int kBins = 44;
+static const int2 kGrid = int2(64, 36);
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 t = float2((id << 1) & 2, id & 2);
+    return float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float4 psmain() : SV_Target {
+    int bins[kBins];
+    int i;
+    [loop] for (i = 0; i < kBins; i++) bins[i] = 0;
+    float2 size;
+    img.GetDimensions(size.x, size.y);
+    [loop] for (int n = 0; n < kGrid.x * kGrid.y; n++) {
+        float2 at = (float2(n % kGrid.x, n / kGrid.x) + 0.5) / kGrid;
+        float w = c.x / max(img.Load(int3(at * size, 0)) + c.y, 1e-9);
+        int b = (int)floor((log2(max(w, 1e-6)) + 2) * 4);
+        if (b < kBins) bins[max(b, 0)]++;
+    }
+    int sum = 0;
+    [loop] for (i = 0; i < kBins; i++) {
+        sum += bins[i];
+        if (sum > kGrid.x * kGrid.y * 3 / 100) return exp2((i + 0.5) / 4.0 - 2);
+    }
+    return 0;
+}
 )";
 
 const char* kClearHlsl = R"(
@@ -676,6 +714,25 @@ private:
         Blit(src, fmt, uvrect, BlitOptions{.gamma = gamma, .alpha = alpha, .taps = taps, .mul = mul, .rtv = rtv});
     }
     void Blit(ID3D12Resource* src, DXGI_FORMAT fmt, const float uvrect[4], const BlitOptions& o);
+    // stereoscopic 3D: the eyes a call that writes this colour surface runs for. Without one it draws depth as a light
+    // sees it, a shadow map, which is the same for both eyes
+    int Eyes(const Surface& rt) const { return stereo::g_on && rt.header ? 2 : 1; }
+    void DrawEye(const State& s, uint32_t prim, uint32_t count, const Assembled& a);
+    void MakeRightEye(const State& s);
+    void CopyEye(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points,
+                 float src_kx, float src_ky);
+    Target* RightEyeOf(uint32_t data);
+    std::unordered_map<uint64_t, Target>::iterator FindSampled(uint64_t key);
+    void CopyLeftEye(uint64_t key, Target& right);
+    void FillStereoConstants(const State& s, const Assembled& a, const DrawTextures& stages, const PsoKey& k,
+                             GuestExtent size, DrawConstants& c);
+    void ApplyStereo();
+    void NoteProjection(const State& s, const DrawShaders& sh, const PsoKey& k, GuestExtent size,
+                        const DrawConstants& c);
+    void ProbeNear();
+    void UpdateConvergence();
+    void DrawStereoFrame(Target* const eyes[2], uint32_t bi, D3D12_RESOURCE_STATES& bs, bool shot);
+    bool WeaveEyes(int left, int right, D3D12_CPU_DESCRIPTOR_HANDLE bb);
     uint32_t EnsureBlitSamplers();
     void DrawFullScreen(ID3D12PipelineState* pso, D3D12_GPU_VIRTUAL_ADDRESS cb, uint32_t srv_slot,
                         std::optional<uint32_t> sampler_slot = {});
@@ -740,6 +797,7 @@ private:
     void UpdateTargetUsed(uint32_t data);
     void DrawGeometry(const Assembled& a);
     void UploadVertexBuffers(const Assembled& a);
+    void UploadIndexBuffer(const Assembled& a);
     // visibility tests
     bool EnsureQueries();
     uint32_t BeginCountedDraw(const State& s);
@@ -766,14 +824,16 @@ private:
     void StartCapture();
     void ResizeSwap();
     void UploadGammaRamp();
-    void DrawFrame(Target* t, uint32_t bi);
+    void DrawFrame(Target* const eyes[2], uint32_t bi);
     void BlitFrame(Target& t, D3D12_CPU_DESCRIPTOR_HANDLE bb);
     // BlitFrame's FSR 1 steps: post_[i] at w x h, kept between frames, its view at kRtvCount + kFrames + i
     ID3D12Resource* PostTarget(int i, uint32_t w, uint32_t h);
-    void CopyScreenshot(ID3D12Resource* bb, D3D12_RESOURCE_STATES& bs);  // DrawFrame, before the overlays
+    // DrawFrame, before the overlays: frame_box_ of a picture
+    void CopyScreenshot(ID3D12Resource* src, D3D12_RESOURCE_STATES& state);
     void SaveScreenshot();                                               // the next Present, before its frame
     void FsrPass(const char* entry, ID3D12Resource* src, DXGI_FORMAT fmt, const float c[20]);
-    void RenderUi();
+    void BuildUi();
+    void DrawUi();
     void ReleaseOldTextures();
     void ResetFrame();
     void CountFps();
@@ -929,7 +989,40 @@ private:
         ComPtr<ID3D12Resource> res;
         uint32_t w = 0, h = 0;
         D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    } post_[2];
+    } post_[kPosts];
+    // the picture one view fills: the backbuffer, or an eye's part of it
+    uint32_t view_w_ = 0;
+    uint32_t view_h_ = 0;
+    int eye_ = 0;             // whose targets are drawn: 0 the left eye's and everything's in 2D, 1 the right eye's
+    uint64_t tick_ = 0;       // Target::tick
+    uint32_t stereo_mode_ = stereo::kOff;  // as last applied
+    float convergence_ = 0;   // the distance on the screen now
+    bool menu_ = false;       // the frame's 2D covered the whole width: what follows is a menu, not markers
+    uint32_t anchor_seen_ = ~0u;  // State::anchor_count when the 2D since began
+    uint32_t pieces_since_ = 0;   // small 2D draws since the title last placed a marker
+    float anchor_w_ = 0;          // the draw's marker distance, found for the left eye
+    std::unique_ptr<leiasr::Weaver> weaver_;
+    ID3D12Resource* weaver_input_ = nullptr;  // post_[kPostPair]'s texture as the weaver last got it
+    bool on_3d_display_ = true;
+    // the frame's depth buffer and what turns its depth into distance, then the nearest distance read back
+    struct NearProbe {
+        uint64_t key = 0;  // targets_ key, 0: no scene drawn this frame
+        float scale = 0;
+        float offset = 0;
+        float origin = 0;  // how far the model was that gave them: the nearest rounds best
+        ComPtr<ID3D12Resource> target;
+        D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        ComPtr<ID3D12Resource> rb;
+        const uint8_t* map = nullptr;
+        uint64_t fence[kFrames] = {};
+        float nearest = 0;  // 0: nothing close
+    } near_;
+    // the geometry of the draw being made, shared by the eyes
+    struct Geometry {
+        uint64_t fence = ~0ull;  // fence_value_ when uploaded: a submit since then took the upload ring back
+        D3D12_VERTEX_BUFFER_VIEW vbv[16];
+        D3D12_INDEX_BUFFER_VIEW ibv;
+    } geometry_;
     D3D12_BOX frame_box_{};               // the frame's rectangle in the backbuffer, BlitFrame's last
     ComPtr<ID3D12Resource> shot_;         // F12: the frame copied out of the backbuffer, saved at the next present
     uint32_t shot_w_ = 0, shot_h_ = 0;
@@ -1017,7 +1110,8 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     if (!CreateRootSignature()) return false;
     CreateFrames();
     CreateGammaLut();
-    ImGui_ImplDX12_Init(dev_.Get(), kFrames, DXGI_FORMAT_B8G8R8A8_UNORM, ui_heap_.Get(),
+    // drawn twice a frame in stereoscopic 3D, each time from buffers of its own
+    ImGui_ImplDX12_Init(dev_.Get(), kFrames * 2, DXGI_FORMAT_B8G8R8A8_UNORM, ui_heap_.Get(),
                         ui_heap_->GetCPUDescriptorHandleForHeapStart(), ui_heap_->GetGPUDescriptorHandleForHeapStart());
     LoadSettings();
     LogShaderCompiler();
@@ -1100,7 +1194,7 @@ void D3D12Backend::CreateBackBufferViews() {
 void D3D12Backend::CreateHeaps() {
     srv_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSrvCount, true, srv_heap_);
     smp_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, kSamplerCount, true, smp_heap_);
-    rtv_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kRtvCount + kFrames + 2, false, rtv_heap_);
+    rtv_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kRtvHeapSize, false, rtv_heap_);
     dsv_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, kDsvCount, false, dsv_heap_);
     CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true, ui_heap_);
     for (uint32_t i = kRtvCount; i-- > 0;) free_rtv_.push_back(i);
@@ -1330,10 +1424,12 @@ uint64_t TargetMapKey(uint32_t data, bool depth) { return uint64_t(data) << 1 | 
 // a smaller depth surface's console size, above the address bits
 constexpr int kKeyWidthShift = 34;
 constexpr int kKeyHeightShift = 48;
+// the right eye's target of a surface in stereoscopic 3D; the left eye's is the one 2D draws to
+constexpr uint64_t kKeyRightEye = 1ull << 62;
 
 // a smaller depth surface laid on the depth buffer's memory is a target of its own
 uint64_t D3D12Backend::SizedTargetKey(uint32_t data, bool depth, uint32_t gw, uint32_t gh) const {
-    uint64_t key = TargetMapKey(data, depth);
+    uint64_t key = TargetMapKey(data, depth) | (eye_ ? kKeyRightEye : 0);
     bool small_depth = depth && (gw != guest_w_ || gh != guest_h_);
     if (!small_depth) return key;
     return key | uint64_t(gw) << kKeyWidthShift | uint64_t(gh) << kKeyHeightShift;
@@ -1356,9 +1452,43 @@ Target* D3D12Backend::FindTarget(const Surface& s, bool depth) {
     uint64_t alt = 0;
     if (ext_ && !ext_->TargetKey(s, depth, alt)) return nullptr;
     TargetSlot slot = FindTargetSlot(s, depth, alt);
-    if (!slot.sized) return nullptr;
+    if (!slot.sized) {
+        // the right eye's is made from the left eye's the first time it is asked for
+        if (eye_ && targets_.count(slot.key & ~kKeyRightEye)) return EnsureTarget(s, depth);
+        return nullptr;
+    }
     UpdateTargetUsed(slot.data);
     return &slot.it->second;
+}
+
+// the right eye's colour target at an address, null when there is none
+Target* D3D12Backend::RightEyeOf(uint32_t data) {
+    auto it = targets_.find(TargetMapKey(data, false) | kKeyRightEye);
+    return it == targets_.end() ? nullptr : &it->second;
+}
+
+// the target a texture reads, for the right eye its own unless only one was drawn since: a shadow map serves both
+std::unordered_map<uint64_t, Target>::iterator D3D12Backend::FindSampled(uint64_t key) {
+    auto it = targets_.find(key);
+    if (!(key & kKeyRightEye)) return it;
+    auto left = targets_.find(key & ~kKeyRightEye);
+    if (left == targets_.end()) return it;
+    return it == targets_.end() || left->second.tick > it->second.tick ? left : it;
+}
+
+// a new right eye's target starts as the left eye's picture, whatever was drawn before it was needed
+void D3D12Backend::CopyLeftEye(uint64_t key, Target& right) {
+    auto it = targets_.find(key & ~kKeyRightEye);
+    if (it == targets_.end()) return;
+    Target& left = it->second;
+    if (left.w != right.w || left.h != right.h || left.fmt != right.fmt) return;
+    Transition(left.res.Get(), left.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    Transition(right.res.Get(), right.state, D3D12_RESOURCE_STATE_COPY_DEST);
+    cl_->CopyResource(right.res.Get(), left.res.Get());
+    right.drawn = left.drawn;
+    right.range = left.range;
+    right.tick = ++tick_;
+    bound_rt_ = bound_ds_ = nullptr;
 }
 
 // the surface's target, made again at its size when that changed
@@ -1384,6 +1514,7 @@ Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth) {
     t.epoch = DirtyEpoch(slot.data);
     t.sig = MemSig(slot.data, t.bytes);
     auto& ref = targets_[slot.key] = std::move(t);
+    if (eye_) CopyLeftEye(slot.key, ref);
     return &ref;
 }
 
@@ -1404,10 +1535,12 @@ bool D3D12Backend::BindTargets(const State& s) {
         if (LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
         Transition(rt->res.Get(), rt->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
         rt->drawn = true;
+        rt->tick = ++tick_;
     }
     if (ds) {
         Transition(ds->res.Get(), ds->state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         ds->drawn = true;
+        ds->tick = ++tick_;
     }
     if (rt != bound_rt_ || ds != bound_ds_) {
         D3D12_CPU_DESCRIPTOR_HANDLE rh = rt ? Cpu(rtv_heap_.Get(), rt->view, rtv_inc_) : D3D12_CPU_DESCRIPTOR_HANDLE{};
@@ -1449,7 +1582,7 @@ ID3D12PipelineState* D3D12Backend::EnsureDepthCopyPipeline() {
 
 // src's depth drawn into dst's depth buffer
 void D3D12Backend::DrawDepthCopy(Target& src, Target& dst, ID3D12PipelineState* pso) {
-    if (cap_) fprintf(cap_, "%04u depth copy %08X to %08X\n", cap_i_++, src.data, dst.data);
+    if (cap_ && !eye_) fprintf(cap_, "%04u depth copy %08X to %08X\n", cap_i_++, src.data, dst.data);
     Transition(src.res.Get(), src.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     Transition(dst.res.Get(), dst.state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     D3D12_CPU_DESCRIPTOR_HANDLE dh = Cpu(dsv_heap_.Get(), dst.view, dsv_inc_);
@@ -1465,6 +1598,7 @@ void D3D12Backend::DrawDepthCopy(Target& src, Target& dst, ID3D12PipelineState* 
     Alloc cb = Upload(256, 256);
     DrawFullScreen(pso, cb.gpu, slot);
     dst.drawn = true;
+    dst.tick = ++tick_;
     bound_rt_ = bound_ds_ = nullptr;
 }
 
@@ -2237,7 +2371,7 @@ ID3D12Resource* D3D12Backend::BindTexture(const State& s, int stage, DrawTexture
     uint64_t alt = 0;
     bool box = true;
     if (ext_) ext_->Sample(d.data, fi.depth, stage, alt, stages.k[stage], box);
-    auto tit = targets_.find(SizedTargetKey(d.data, fi.depth, d.width, d.height) | alt);
+    auto tit = FindSampled(SizedTargetKey(d.data, fi.depth, d.width, d.height) | alt);
     if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed) {
         return BindTargetTexture(s, stage, d, tit->second, box, stages);
     }
@@ -2962,27 +3096,35 @@ D3D_PRIMITIVE_TOPOLOGY PrimitiveTopology(const Assembled& a) {
 }
 
 void D3D12Backend::UploadVertexBuffers(const Assembled& a) {
-    D3D12_VERTEX_BUFFER_VIEW vbv[16];
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
         Alloc vb = Upload(b.bytes, 16);
         std::memcpy(vb.cpu, b.src, b.bytes);
-        vbv[i] = {vb.gpu, b.bytes, b.stride};
+        geometry_.vbv[i] = {vb.gpu, b.bytes, b.stride};
     }
-    cl_->IASetVertexBuffers(0, a.buffer_count, vbv);
+}
+
+void D3D12Backend::UploadIndexBuffer(const Assembled& a) {
+    if (!a.index_count) return;
+    uint32_t ibytes = a.index_count * (a.index16 ? 2 : 4);
+    Alloc ib = Upload(ibytes, 4);
+    std::memcpy(ib.cpu, a.index_src, ibytes);
+    geometry_.ibv = {ib.gpu, ibytes, a.index16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT};
 }
 
 void D3D12Backend::DrawGeometry(const Assembled& a) {
-    UploadVertexBuffers(a);
+    // the second eye draws what the first one uploaded
+    if (!eye_ || geometry_.fence != fence_value_) {
+        UploadVertexBuffers(a);
+        UploadIndexBuffer(a);
+        geometry_.fence = fence_value_;
+    }
+    cl_->IASetVertexBuffers(0, a.buffer_count, geometry_.vbv);
     D3D_PRIMITIVE_TOPOLOGY topology = PrimitiveTopology(a);
     if (topology != binds_.topology) cl_->IASetPrimitiveTopology(topology);
     binds_.topology = topology;
     if (a.index_count) {
-        uint32_t ibytes = a.index_count * (a.index16 ? 2 : 4);
-        Alloc ib = Upload(ibytes, 4);
-        std::memcpy(ib.cpu, a.index_src, ibytes);
-        D3D12_INDEX_BUFFER_VIEW ibv{ib.gpu, ibytes, a.index16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT};
-        cl_->IASetIndexBuffer(&ibv);
+        cl_->IASetIndexBuffer(&geometry_.ibv);
         cl_->DrawIndexedInstanced(a.index_count, 1, 0, a.base_vertex, 0);
     } else {
         cl_->DrawInstanced(a.draw_count, 1, 0, 0);
@@ -3127,13 +3269,115 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     PerfScope perf_draw{g_perf.draw};
     g_perf.draws++;
     if (cap_) CapStep(s.rt);
-    if (DepthCopy(s)) return;
+    if (DepthCopy(s)) {
+        if (Eyes(s.rt) > 1) {
+            eye_ = 1;
+            DepthCopy(s);
+            eye_ = 0;
+        }
+        return;
+    }
     DrawEnd draw_end{ext_};
     if (ext_) ext_->BeginDraw(s);
     Assembled& a = asm_;
     if (!AssembleDraw(s, prim, start, count, indices, a)) return;
     // past the ring every upload is a buffer of its own: seconds lost on a frame that draws a whole level once
     if (CurrentFrame().used > kUploadSize - kUploadReserve) Submit(true);
+    if (Eyes(s.rt) > 1) MakeRightEye(s);
+    for (eye_ = 0; eye_ < Eyes(s.rt); eye_++) DrawEye(s, prim, count, a);
+    eye_ = 0;
+}
+
+// a draw's right-eye targets, made before the left eye draws: one made after would start as the left eye's picture
+// with this draw already in it, and get the draw a second time
+void D3D12Backend::MakeRightEye(const State& s) {
+    bool depth = s.rs[kRsZEnable] || s.rs[kRsStencilEnable];
+    for (int eye = 0; eye < 2; eye++) {
+        eye_ = eye;  // the left eye's first: the right eye's starts as its copy
+        EnsureTarget(s.rt, false);
+        if (depth) EnsureTarget(s.zs, true);
+    }
+    eye_ = 0;
+}
+
+namespace {
+constexpr float kLargestMarker = 96;  // pixels of the title's frame
+
+// the distance of the point in the world a small piece of 2D marks (a target's bracket), 0 for none. Only the points
+// of the title's latest placement count: it draws a marker right after placing it, while other 2D near a target (a
+// message box's tiles over it) comes later, and must keep its place
+float AnchorDistance(const State& s, const Assembled& a) {
+    constexpr float kReach = 32;  // pixels of the title's frame
+    if (a.x_max - a.x_min > kLargestMarker || a.y_max - a.y_min > kLargestMarker) return 0;
+    float best = kReach, w = 0;
+    uint32_t first = std::max(s.anchor_first, s.anchor_count - std::min<uint32_t>(s.anchor_count, stereo::kAnchors));
+    for (uint32_t i = first; i < s.anchor_count; i++) {
+        const stereo::Anchor& p = s.anchors[i % stereo::kAnchors];
+        if (p.w <= 0) continue;
+        float gap = std::max({a.x_min - p.x, p.x - a.x_max, a.y_min - p.y, p.y - a.y_max, 0.0f});
+        if (gap < best) {
+            best = gap;
+            w = p.w;
+        }
+    }
+    return w;
+}
+}  // namespace
+
+// Where an eye sees the draw. The title's camera moves sideways by half the eyes' distance and its frustum shears
+// back so that both eyes agree at the convergence distance: along clip x that is separation * (w - convergence), the
+// same for every projection. It comes after the title's vertex program, so whatever that made from the vertex in the
+// world or in a light's view (fog, lighting, shadow map coordinates) stays with the surface in both eyes.
+void D3D12Backend::FillStereoConstants(const State& s, const Assembled& a, const DrawTextures& stages,
+                                       const PsoKey& k, GuestExtent size, DrawConstants& c) {
+    if (!stereo::g_on || !bound_rt_) return;
+    // a picture of another shape is a texture in the making, from a camera of its own
+    if (size.w * guest_h_ != size.h * guest_w_) {
+        LOG_FIRST(16, "stereo: target %08X (%ux%u) keeps one view", bound_rt_->data, size.w, size.h);
+        return;
+    }
+    const app::Settings& set = app::Get();
+    float move = float(set.stereo_separation) / 1000 * (eye_ ? 1.0f : -1.0f);  // of half the width, at the horizon
+    if (!a.pretransformed) {
+        c.stereo[0] = move;
+        // what is drawn without depth lies behind everything (the sky), however near the title models it
+        c.stereo[1] = k.zen ? -move * convergence_ : 0;
+        return;
+    }
+    c.stereo[3] = 1;
+    // pictures over the whole screen, and effects that draw a piece of the frame back where it was, stay in place
+    for (int i = 0; i < 4; i++)
+        if (stages.rt[i] && !stages.info[i].shadow) return;
+    if (a.x_max - a.x_min >= 0.9f * float(size.w)) {
+        menu_ = true;
+        return;
+    }
+    // a marker goes as deep as what it marks: at the screen's depth it would be seen double over a target far behind it
+    // the pieces of a marker follow its placement at once, one after another: a few small draws, ended by the first
+    // that marks nothing. Matched once for both eyes
+    constexpr uint32_t kMarkerPieces = 8;
+    if (!eye_) {
+        if (s.anchor_count != anchor_seen_) {
+            anchor_seen_ = s.anchor_count;
+            pieces_since_ = 0;
+        }
+        anchor_w_ = menu_ || pieces_since_ >= kMarkerPieces ? 0 : AnchorDistance(s, a);
+        pieces_since_ = anchor_w_ > 0 ? pieces_since_ + 1 : kMarkerPieces;
+    }
+    float w = anchor_w_;
+    // the crosshair, a square in the very middle over a scene, is aimed at what is far away
+    bool aim = near_.key && !menu_ && a.x_max - a.x_min <= kLargestMarker &&
+               std::fabs((a.x_max - a.x_min) - (a.y_max - a.y_min)) <= 1 && std::fabs(a.x_min + a.x_max - float(size.w)) <= 2 &&
+               std::fabs(a.y_min + a.y_max - float(size.h)) <= 2;
+    c.stereo[2] = w > 0 ? move * (1 - convergence_ / w) : aim ? move : move * float(set.stereo_hud_depth) / 100;
+    if (cap_ && !eye_)
+        fprintf(cap_, "     2D %.0f..%.0f x %.0f..%.0f distance %.1f (placement %u)\n", a.x_min, a.x_max, a.y_min,
+                a.y_max, w, s.anchor_count);
+}
+
+// one draw into one eye's targets
+void D3D12Backend::DrawEye(const State& s, uint32_t prim, uint32_t count, const Assembled& a) {
+    const bool capture = cap_ && !eye_;
     if (!BindTargets(s)) return;
     if (ext_ && ext_->Bound(*this, s, bound_rt_, bound_ds_, a.pretransformed) && !BindTargets(s)) return;
 
@@ -3167,10 +3411,12 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     SurfaceSize(bound_rt_ ? s.rt : s.zs, size.w, size.h);
     DrawConstants c{};
     HudFit(a, size, stages, c.hud);
+    FillStereoConstants(s, a, stages, k, size, c);
     UploadConstants(s, sh, k, stages, size, c);
     if (ext_) binds_ = {};
+    if (stereo::g_on && !eye_) NoteProjection(s, sh, k, size, c);
 
-    if (cap_) {
+    if (capture) {
         CaptureDraw(s, prim, count, k, c, stages);
         EndDrawCapture(s, a, count, c);
         CaptureShaders(s, a, sh, pk);
@@ -3182,7 +3428,7 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     SetBlendFactorStencilRef(s);
 
     // geometry, counted while the title runs a visibility test
-    uint32_t query = BeginCountedDraw(s);
+    uint32_t query = eye_ ? kNoQuery : BeginCountedDraw(s);  // the title counts one view's pixels
     DrawGeometry(a);
     EndCountedDraw(query);
 }
@@ -3230,6 +3476,7 @@ void D3D12Backend::ClearTarget(Target& t, const State& s, const ClearArgs& c, st
         }
     }
     t.drawn = true;
+    t.tick = ++tick_;
 }
 
 // ClearChannels' pipeline for the target format and channel mask, kept in blit_psos_; null when it can't be made
@@ -3273,16 +3520,16 @@ void D3D12Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
         fprintf(cap_, "%04u clear rt %08X ds %08X flags %X color %08X z %.3f\n", cap_i_++, s.rt.data, s.zs.data, flags,
                 color, z);
     }
-    Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
-    Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
-    uint32_t gw;
-    uint32_t gh;
-    SurfaceSize(rt ? s.rt : s.zs, gw, gh);
-    std::vector<D3D12_RECT> rs;
     ClearArgs c{.count = count, .rects = rects, .flags = flags, .color = color, .z = z, .stencil = stencil};
-    for (Target* t : {rt, ds}) {
-        if (t) ClearTarget(*t, s, c, rs);
+    std::vector<D3D12_RECT> rs;
+    for (eye_ = 0; eye_ < Eyes(s.rt); eye_++) {
+        Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
+        Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
+        for (Target* t : {rt, ds}) {
+            if (t) ClearTarget(*t, s, c, rs);
+        }
     }
+    eye_ = 0;
 }
 
 // CopyRects' guest lists: src_rects RECTs, dst_points POINTs, all int32
@@ -3393,6 +3640,7 @@ void D3D12Backend::CopyByDraw(const Target& src_t, ID3D12Resource* src_res, D3D1
         Blit(src_res, src_t.fmt, uv, o);
     }
     dst_t.drawn = true;
+    dst_t.tick = ++tick_;
     bound_rt_ = bound_ds_ = nullptr;
 }
 
@@ -3430,14 +3678,21 @@ void D3D12Backend::CopyByRegion(const Target& src_t, ID3D12Resource* src_res, D3
         cl_->CopyTextureRegion(&dl, dx, dy, 0, &sl, &b);
     }
     dst_t.drawn = true;
+    dst_t.tick = ++tick_;
     bound_rt_ = bound_ds_ = nullptr;
 }
 
 void D3D12Backend::Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects,
                         uint32_t dst_points, float src_kx, float src_ky) {
     PerfScope perf_copy{g_perf.copy};
+    for (eye_ = 0; eye_ < Eyes(dst); eye_++) CopyEye(src, dst, count, src_rects, dst_points, src_kx, src_ky);
+    eye_ = 0;
+}
+
+void D3D12Backend::CopyEye(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects,
+                           uint32_t dst_points, float src_kx, float src_ky) {
     Target* src_t = FindTarget(src, false);
-    if (cap_) {
+    if (cap_ && !eye_) {
         const char* from = "memory";
         if (src_t) from = src_t->drawn ? "target" : "idle target";
         fprintf(cap_, "%04u copy %08X %s to %08X\n", cap_i_++, src.data, from, dst.data);
@@ -3461,7 +3716,7 @@ void D3D12Backend::Copy(const Surface& src, const Surface& dst, uint32_t count, 
         return;
     }
     CopyByRegion(*src_t, src_t->res.Get(), src_t->state, *dst_t, l);
-    if (cap_) {
+    if (cap_ && !eye_) {
         char name[32];
         snprintf(name, sizeof(name), "%04u_copy_%08X", cap_i_, dst_t->data);
         CapSave(*dst_t, name);
@@ -3489,6 +3744,11 @@ void D3D12Backend::ResizeSwap() {
 void D3D12Backend::FinishCapture(const Surface& front) {
     CapStep(Surface{});
     if (Target* f = FindTarget(front, false)) CapSave(*f, "final");
+    if (stereo::g_on) {
+        eye_ = 1;
+        if (Target* f = FindTarget(front, false)) CapSave(*f, "final_right");
+        eye_ = 0;
+    }
     for (auto& t : cap_tex_) {
         char name[32];
         snprintf(name, sizeof(name), "tex_%08X", t.data);
@@ -3552,6 +3812,7 @@ ID3D12Resource* D3D12Backend::PostTarget(int i, uint32_t w, uint32_t h) {
         td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
         D3D12_CLEAR_VALUE cv{};
         cv.Format = kBgra;
+        cv.Color[3] = 1;  // DrawStereoFrame clears the eyes to opaque black
         p.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
         if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, p.state, &cv, IID_PPV_ARGS(&p.res)))) {
             p.res = nullptr;
@@ -3585,12 +3846,12 @@ void D3D12Backend::FsrPass(const char* entry, ID3D12Resource* src, DXGI_FORMAT f
 void D3D12Backend::BlitFrame(Target& t, D3D12_CPU_DESCRIPTOR_HANDLE bb) {
     // 4:3, or the output's own shape (16:9 to 32:9) when the console reports a widescreen display
     float aspect = app::PresentAspect();
-    float w = float(bb_w_);
-    float h = float(bb_h_);
+    float w = float(view_w_);
+    float h = float(view_h_);
     float vw = std::min(w, h * aspect);
     float vh = vw / aspect;
     float uv[4] = {0, 0, 1, 1};
-    D3D12_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
+    D3D12_RECT scissor{0, 0, LONG(view_w_), LONG(view_h_)};
     Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     D3D12_RESOURCE_DESC sd = t.res->GetDesc();
     const app::Settings& s = app::Get();
@@ -3666,19 +3927,109 @@ void D3D12Backend::BlitFrame(Target& t, D3D12_CPU_DESCRIPTOR_HANDLE bb) {
     }
 }
 
-void D3D12Backend::RenderUi() {
+// the frame's overlays, laid out for one view; DrawUi draws them, once per eye in stereoscopic 3D
+void D3D12Backend::BuildUi() {
     std::lock_guard lock(app::UiLock());
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
+    if (stereo::g_on) ImGui::GetIO().DisplaySize = ImVec2(float(view_w_), float(view_h_));
     ImGui::NewFrame();
     if (app::kGame.ui) app::kGame.ui(fps_);
     ImGui::Render();
+}
+
+void D3D12Backend::DrawUi() {
+    std::lock_guard lock(app::UiLock());
     ID3D12DescriptorHeap* uh[] = {ui_heap_.Get()};
     cl_->SetDescriptorHeaps(1, uh);
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), cl_.Get());
 }
 
-void D3D12Backend::DrawFrame(Target* t, uint32_t bi) {
+// the two finished views to the display, through its weaver; false when that failed and nothing was drawn
+bool D3D12Backend::WeaveEyes(int left, int right, D3D12_CPU_DESCRIPTOR_HANDLE bb) {
+    ID3D12Resource* pair = PostTarget(kPostPair, view_w_ * 2, view_h_);
+    if (!pair || !weaver_) return false;
+    Transition(pair, post_[kPostPair].state, D3D12_RESOURCE_STATE_COPY_DEST);
+    uint32_t x = 0;
+    for (int eye : {left, right}) {
+        Transition(post_[eye].res.Get(), post_[eye].state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION dl{pair, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        D3D12_TEXTURE_COPY_LOCATION sl{post_[eye].res.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        cl_->CopyTextureRegion(&dl, x, 0, 0, &sl, nullptr);
+        x += view_w_;
+    }
+    Transition(pair, post_[kPostPair].state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    cl_->OMSetRenderTargets(1, &bb, FALSE, nullptr);
+    bool woven = (weaver_input_ == pair || weaver_->SetInput(pair, view_w_, view_h_)) &&
+                 weaver_->Weave(cl_.Get(), bb_w_, bb_h_);
+    weaver_input_ = woven ? pair : nullptr;
+    Begin();  // the weaver leaves its own heaps and root signature
+    return woven;
+}
+
+// each eye's view finished on its own (upscaling, sharpening, overlays), then both put into the backbuffer
+void D3D12Backend::DrawStereoFrame(Target* const eyes[2], uint32_t bi, D3D12_RESOURCE_STATES& bs, bool shot) {
+    D3D12_CPU_DESCRIPTOR_HANDLE bb = Cpu(rtv_heap_.Get(), kRtvCount + bi, rtv_inc_);
+    if (stereo_mode_ == stereo::kSideBySideFull) view_w_ = std::max(bb_w_ / 2, 1u);
+    if (stereo_mode_ == stereo::kOverUnderFull) view_h_ = std::max(bb_h_ / 2, 1u);
+    BuildUi();
+    for (int eye = 0; eye < 2; eye++) {
+        Post& p = post_[kPostEye + eye];
+        if (!PostTarget(kPostEye + eye, view_w_, view_h_)) return;
+        Transition(p.res.Get(), p.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        D3D12_CPU_DESCRIPTOR_HANDLE rh = Cpu(rtv_heap_.Get(), kRtvCount + kFrames + kPostEye + eye, rtv_inc_);
+        float black[4] = {0, 0, 0, 1};
+        cl_->ClearRenderTargetView(rh, black, 0, nullptr);
+        cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
+        bound_rt_ = bound_ds_ = nullptr;
+        if (eyes[eye]) BlitFrame(*eyes[eye], rh);
+        if (!shot) {
+            DrawUi();
+            Begin();  // ImGui leaves its own heap and root signature
+        }
+    }
+    bool swap = app::Get().stereo_swap_eyes;
+    int left = kPostEye + (swap ? 1 : 0), right = kPostEye + (swap ? 0 : 1);
+    frame_box_ = {0, 0, 0, bb_w_, bb_h_, 1};
+    if (stereo_mode_ == stereo::kLeiaSR && on_3d_display_) {
+        if (WeaveEyes(left, right, bb)) {
+            // the woven pixels only make sense on the display: a screenshot is the pair it was made from
+            if (shot) {
+                frame_box_ = {0, 0, 0, view_w_ * 2, view_h_, 1};
+                CopyScreenshot(post_[kPostPair].res.Get(), post_[kPostPair].state);
+            }
+            return;
+        }
+        Flush();
+        weaver_.reset();
+        app::PostNote("LeiaSR stopped working: shown in 2D");
+    }
+    // half of the output for each eye, squeezed or whole; the left eye's everywhere when there is no weaver
+    bool halves = stereo_mode_ != stereo::kLeiaSR;
+    bool over_under = stereo_mode_ == stereo::kOverUnder || stereo_mode_ == stereo::kOverUnderFull;
+    bool squeezed = stereo_mode_ == stereo::kSideBySide || stereo_mode_ == stereo::kOverUnder;
+    float w = float(bb_w_) / (halves && !over_under ? 2 : 1), h = float(bb_h_) / (halves && over_under ? 2 : 1);
+    cl_->OMSetRenderTargets(1, &bb, FALSE, nullptr);
+    bound_rt_ = bound_ds_ = nullptr;
+    D3D12_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
+    for (int i = 0; i < (halves ? 2 : 1); i++) {
+        Post& p = post_[i ? right : left];
+        Transition(p.res.Get(), p.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        D3D12_VIEWPORT vp{i && !over_under ? w : 0, i && over_under ? h : 0, w, h, 0, 1};
+        cl_->RSSetViewports(1, &vp);
+        cl_->RSSetScissorRects(1, &scissor);
+        binds_ = {};
+        float uv[4] = {0, 0, 1, 1};
+        Blit(p.res.Get(), kBgra, uv, {.taps = squeezed ? 2u : 1u});
+    }
+    if (shot) CopyScreenshot(bb_[bi].Get(), bs);
+}
+
+// eyes: the frame as each eye saw it; 2D uses the first alone
+void D3D12Backend::DrawFrame(Target* const eyes[2], uint32_t bi) {
+    Target* t = eyes[0];
+    view_w_ = bb_w_;
+    view_h_ = bb_h_;
     D3D12_RESOURCE_STATES bs = D3D12_RESOURCE_STATE_PRESENT;
     Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_RENDER_TARGET);
     D3D12_CPU_DESCRIPTOR_HANDLE rh = Cpu(rtv_heap_.Get(), kRtvCount + bi, rtv_inc_);
@@ -3686,12 +4037,18 @@ void D3D12Backend::DrawFrame(Target* t, uint32_t bi) {
     cl_->ClearRenderTargetView(rh, black, 0, nullptr);
     cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
+    if (stereo::g_on) {
+        DrawStereoFrame(eyes, bi, bs, t && g_screenshot.exchange(false));
+        Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_PRESENT);
+        return;
+    }
     if (t) BlitFrame(*t, rh);
     if (t && g_screenshot.exchange(false)) {
         CopyScreenshot(bb_[bi].Get(), bs);
         cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
     }
-    RenderUi();
+    BuildUi();
+    DrawUi();
     Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_PRESENT);
 }
 
@@ -3773,10 +4130,11 @@ void LogPerf() {
     }
 }
 
-void D3D12Backend::CopyScreenshot(ID3D12Resource* bb, D3D12_RESOURCE_STATES& bs) {
+void D3D12Backend::CopyScreenshot(ID3D12Resource* src, D3D12_RESOURCE_STATES& state) {
     D3D12_BOX box = frame_box_;
-    box.right = std::min<UINT>(box.right, bb_w_);
-    box.bottom = std::min<UINT>(box.bottom, bb_h_);
+    D3D12_RESOURCE_DESC sd = src->GetDesc();
+    box.right = std::min<UINT>(box.right, UINT(sd.Width));
+    box.bottom = std::min<UINT>(box.bottom, sd.Height);
     if (box.right <= box.left || box.bottom <= box.top) return;
     uint32_t w = box.right - box.left, h = box.bottom - box.top;
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
@@ -3787,13 +4145,14 @@ void D3D12Backend::CopyScreenshot(ID3D12Resource* bb, D3D12_RESOURCE_STATES& bs)
         LOGE("screenshot: no copy of %ux%u", w, h);
         return;
     }
-    Transition(bb, bs, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_RESOURCE_STATES was = state;
+    Transition(src, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_TEXTURE_COPY_LOCATION dl{shot.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-    D3D12_TEXTURE_COPY_LOCATION sl{bb, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    D3D12_TEXTURE_COPY_LOCATION sl{src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
     cl_->CopyTextureRegion(&dl, 0, 0, 0, &sl, &box);
     D3D12_RESOURCE_STATES ss = D3D12_RESOURCE_STATE_COPY_DEST;
     Transition(shot.Get(), ss, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    Transition(bb, bs, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    Transition(src, state, was);
     shot_ = shot;
     shot_w_ = w;
     shot_h_ = h;
@@ -3838,14 +4197,19 @@ void D3D12Backend::Present(const Surface& front) {
         StartCapture();
     }
     ResizeSwap();
-    Target* t = EnsureTarget(front, false);
-    if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
-    if (t) Resolve(*t);
+    Target* eyes[2] = {};
+    for (eye_ = 0; eye_ < (stereo::g_on ? 2 : 1); eye_++) {
+        Target* t = eyes[eye_] = EnsureTarget(front, false);
+        if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
+        if (t) Resolve(*t);
+    }
+    eye_ = 0;
+    if (stereo::g_on) ProbeNear();
     if (ramp_dirty_) UploadGammaRamp();
     Transition(lut_.Get(), lut_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
     uint32_t bi = swap_->GetCurrentBackBufferIndex();
-    DrawFrame(t, bi);
+    DrawFrame(eyes, bi);
     Submit(false);
     present_fence_[presents_ % (kFrames + 1)].store(fence_value_);
     DeliverReports();
@@ -3870,8 +4234,136 @@ void D3D12Backend::WaitGpuFrame(uint64_t n) {
     if (fence > fence_->GetCompletedValue()) fence_->SetEventOnCompletion(fence, nullptr);
 }
 
+// A perspective draw that writes depth tells how the frame's depth buffer turns into distance. Its vertex program takes
+// clip z and w as dot products with c2 and c3, where z = w (1 + e) - near for this projection: the depth kept is
+// near / w - e, reversed
+void D3D12Backend::NoteProjection(const State& s, const DrawShaders& sh, const PsoKey& k, GuestExtent size,
+                                  const DrawConstants& c) {
+    if (!sh.prog || !k.zen || !k.zwrite || !bound_rt_ || size.w != guest_w_ || size.h != guest_h_) return;
+    const auto& z = s.vsc[kVsConstantBias + 2];
+    const auto& w = s.vsc[kVsConstantBias + 3];
+    float len = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+    if (std::fabs(len - 1) > 0.02f) return;
+    float slope = (z[0] * w[0] + z[1] * w[1] + z[2] * w[2]) / len;
+    float nearest = slope * w[3] - z[3];
+    if (std::fabs(slope - 1) > 0.01f || !(nearest > 1e-3f && nearest < 100)) return;
+    uint64_t key = SizedTargetKey(mem::VirtualFromPhysical(s.zs.data), true, size.w, size.h);
+    float origin = std::fabs(w[3]);
+    if (near_.key == key && origin >= near_.origin) return;
+    near_.key = key;
+    near_.origin = origin;
+    near_.scale = c.zparams[0] ? c.zparams[0] * c.zparams[1] : nearest;
+    near_.offset = c.zparams[0] ? c.zparams[0] : slope - 1;
+}
+
+// reads how near the frame's scene came a few frames ago, and has the GPU find it for this one
+void D3D12Backend::ProbeNear() {
+    uint64_t key = std::exchange(near_.key, 0);
+    menu_ = false;
+    if (!app::Get().stereo_auto_convergence) return;
+    if (!near_.target) {
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC td = Texture2DDesc(DXGI_FORMAT_R32_FLOAT, 1, 1);
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        D3D12_HEAP_PROPERTIES rp{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC bd = BufferDesc(kFrames * D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+        void* p = nullptr;
+        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, near_.state, nullptr,
+                                                 IID_PPV_ARGS(&near_.target))) ||
+            FAILED(dev_->CreateCommittedResource(&rp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                 nullptr, IID_PPV_ARGS(&near_.rb))) ||
+            FAILED(near_.rb->Map(0, nullptr, &p))) {
+            near_.target = nullptr;
+            return;
+        }
+        near_.map = static_cast<const uint8_t*>(p);
+        dev_->CreateRenderTargetView(near_.target.Get(), nullptr, Cpu(rtv_heap_.Get(), kNearView, rtv_inc_));
+    }
+    // this frame's slot was last written kFrames ago: finished
+    uint32_t slot = uint32_t(frame_ % kFrames);
+    if (near_.fence[slot] && near_.fence[slot] <= fence_->GetCompletedValue()) {
+        std::memcpy(&near_.nearest, near_.map + slot * D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, sizeof(float));
+        near_.fence[slot] = 0;
+    }
+    auto it = targets_.find(key);
+    if (!key || it == targets_.end()) {
+        // a frame without a scene (a menu, a loading screen): what was near before is gone, and so are the
+        // measurements still on their way
+        near_.nearest = 0;
+        for (uint64_t& f : near_.fence) f = 0;
+        return;
+    }
+    Target& z = it->second;
+    Transition(z.res.Get(), z.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    Transition(near_.target.Get(), near_.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    ID3D12Resource* src[3] = {z.res.Get()};
+    DXGI_FORMAT fmt[3] = {kDepthRead};
+    float c[8] = {near_.scale, near_.offset};
+    Pass(kNearHlsl, "psmain", DXGI_FORMAT_R32_FLOAT, Cpu(rtv_heap_.Get(), kNearView, rtv_inc_), 1, 1, src, fmt, c, -1);
+    Transition(near_.target.Get(), near_.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION dl{near_.rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    dl.PlacedFootprint.Offset = slot * uint64_t(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+    dl.PlacedFootprint.Footprint = {DXGI_FORMAT_R32_FLOAT, 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+    D3D12_TEXTURE_COPY_LOCATION sl{near_.target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    cl_->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+    near_.fence[slot] = fence_value_ + 1;
+}
+
+// The distance on the screen follows the setting, but comes closer while something near fills the picture (a cutscene's
+// face, a cockpit): past the convergence it would stand out of the screen further than eyes can follow
+void D3D12Backend::UpdateConvergence() {
+    constexpr float kOutMost = 1.7f;  // convergence over the nearest distance: how far things may stand out
+    constexpr float kCut = 2.5f;      // a change this big is another shot: no glide
+    constexpr float kGlide = 3.0f;    // per second
+    static auto last = std::chrono::steady_clock::now();
+    auto now = std::chrono::steady_clock::now();
+    float dt = std::min(std::chrono::duration<float>(now - last).count(), 0.1f);
+    last = now;
+    float want = float(std::max(app::Get().stereo_convergence, 1u));
+    if (app::Get().stereo_auto_convergence && near_.nearest > 0) want = std::min(want, near_.nearest * kOutMost);
+    float ratio = convergence_ > 0 ? want / convergence_ : 0;
+    if (ratio > kCut || ratio < 1 / kCut) convergence_ = want;
+    else convergence_ *= std::pow(ratio, 1 - std::exp(-kGlide * dt));
+    if (diag::Perf() && presents_ % 120 == 0) LOGI("stereo: nearest %.2f, convergence %.2f", near_.nearest, convergence_);
+}
+
+// the stereoscopic 3D settings, between frames
+void D3D12Backend::ApplyStereo() {
+    constexpr uint64_t kDisplayCheckEvery = 30;  // presents
+    uint32_t mode = app::Get().stereo_mode;
+    if (mode != stereo_mode_) {
+        if (weaver_) {
+            Flush();  // the GPU is done with what the weaver holds
+            weaver_.reset();
+        }
+        weaver_input_ = nullptr;
+        stereo_mode_ = mode;
+        if (mode == stereo::kLeiaSR) {
+            std::string error;
+            weaver_ = leiasr::Create(dev_.Get(), app::Window(), error);
+            if (!weaver_) {
+                LOGW("stereo: %s", error.c_str());
+                app::PostNote(error);
+            }
+            on_3d_display_ = true;
+        }
+        LOGR("stereo: %s", app::StereoModeName(mode));
+    }
+    bool on = mode != stereo::kOff && (mode != stereo::kLeiaSR || weaver_);
+    if (weaver_ && presents_ % kDisplayCheckEvery == 0) on_3d_display_ = weaver_->OnDisplay();
+    if (stereo::g_on && !on) {
+        for (auto it = targets_.begin(); it != targets_.end();) {
+            auto at = it++;
+            if (at->first & kKeyRightEye) ReleaseTarget(at);
+        }
+    }
+    stereo::g_on = on;
+    if (on) UpdateConvergence();
+}
+
 void D3D12Backend::ApplySettings() {
     if (texturedumper::Update()) ReleasePackTextures();
+    ApplyStereo();
     float want = app::RenderScale(guest_h_);
     bool remake = ext_ && ext_->Settings();
     if (std::fabs(want - scale_) > 1e-4f || remake) {
@@ -3927,6 +4419,12 @@ void D3D12Backend::Sync(uint32_t data, uint32_t) {
     t.read = std::move(px);
     t.drawn = false;
     t.sig = MemSig(t.data, t.bytes);
+    // the left eye's pixels are in guest memory now: no CPU write to the right eye's picture, what changes next is
+    if (Target* right = RightEyeOf(data); right && right->gw == t.gw && right->gh == t.gh) {
+        right->read = t.read;
+        right->drawn = false;
+        right->sig = t.sig;
+    }
 }
 
 // A NOOVERWRITE lock: the console reads whatever the GPU has finished, so a surface locked every frame gets the newest
@@ -4032,6 +4530,10 @@ void D3D12Backend::RecordLate(uint32_t data) {
     // what DeliverLate or Sync left in guest memory is no CPU write to upload back
     t.sig = MemSig(t.data, t.bytes);
     t.read.clear();
+    if (Target* right = RightEyeOf(data)) {
+        right->sig = t.sig;
+        right->read.clear();
+    }
     std::lock_guard lock(late_lock_);
     Late& l = late_[data];
     if (l.gw != t.gw || l.gh != t.gh) {

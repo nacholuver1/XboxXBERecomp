@@ -109,6 +109,9 @@ struct DrawConstants {
     float rtshift[4];    // per kTexTarget stage: host pixels its reads move along x and y, negative up and left
     float zparams[4];    // ReversedDepthHlsl: a w buffer's scale (0 for a z buffer), its far w, the polygon offset
     float hud[4];        // pretransformed x scale and offset: 2D drawn for 4:3 keeps its shape on a wider output
+    // stereoscopic 3D, the eye's move along clip x: a perspective vertex by x times its w plus y, a 2D one (w 1, or
+    // any with w set) by z; all 0 for a single view
+    float stereo[4];
 };
 
 }  // namespace gpu

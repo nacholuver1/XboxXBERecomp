@@ -56,6 +56,7 @@ const char* kCommonTail = R"(    float4 spread[4];
     float4 rtshift;
     float4 zparams;
     float4 hud;
+    float4 stereo;
 };
 )";
 
@@ -69,6 +70,11 @@ std::string Common() { return kCommonHead + Hooks().Constants() + kCommonTail; }
 // vertex programs
 
 const char* kVsHelpers = R"(
+// clip x seen from the eye (DrawConstants::stereo): an off-axis camera moves and shears x alone, by an amount linear in w
+float StereoX(float x, float w) {
+    precise float moved = x + (stereo.w != 0 || w == 1 ? stereo.z * w : stereo.x * w + stereo.y);
+    return moved;
+}
 float4 mac_mul(float4 a, float4 b) { return (a == 0 || b == 0) ? (float4)0 : a * b; }
 int mac_arl(float v) { return (int)floor(v + 1e-3); }
 // magnitude clamped between 1 / 2^64 and 2^64, sign kept
@@ -241,6 +247,7 @@ const char* kVsEpilogue = R"(
         wz = scale * dot(clip_wv, clip_wr - clip_zr) + q.w * (1 - scale - c[59].z * surf.z);
     }
     o.pos = q;
+    o.pos.x = StereoX(q.x, q.w);
     o.d0 = saturate(oD0);
     o.d1 = saturate(oD1);
     o.b0 = saturate(oB0);
@@ -997,6 +1004,7 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     if (surf.w == 0 && abs(sp.x - (surf.x - 0.5)) < 1e-3) cp.x = cp.w;
     if (surf.w == 0 && abs(sp.y - (surf.y - 0.5)) < 1e-3) cp.y = -cp.w;
     o.pos = cp;
+    o.pos.x = StereoX(cp.x, cp.w);
     o.d0 = saturate(oD0);
     o.d1 = saturate(oD1);
     o.b0 = o.d0;

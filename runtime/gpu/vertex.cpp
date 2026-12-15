@@ -181,7 +181,7 @@ void ResetAssembled(Assembled& out) {
     out.draw_count = 0;
     out.index_count = 0;
     out.base_vertex = 0;
-    out.x_min = out.x_max = 0;
+    out.x_min = out.x_max = out.y_min = out.y_max = 0;
 }
 
 // the draw as Assemble got it, plus the vertex range it reads
@@ -347,22 +347,26 @@ bool UseIndexList(Assembled& out) {
 constexpr uint64_t kDenseSpanPerVertex = 4;
 constexpr uint64_t kDenseSpanSlack = 1024;
 
-// a pretransformed draw's screen x range, from its XYZRHW positions
-void ScreenXRange(const State& s, const VertexShader& layout, const DrawRange& d, Assembled& out) {
+// a pretransformed draw's range on the screen, from its XYZRHW positions
+void ScreenRange(const State& s, const VertexShader& layout, const DrawRange& d, Assembled& out) {
     using namespace kernel;
     const auto& in = layout.inputs[0];
     const auto& st = s.streams[size_t(in.stream)];
     uint32_t stride = StrideOf(s, layout, in);
     const uint8_t* src = static_cast<const uint8_t*>(HostPtr(mem::VirtualFromPhysical(R32(st.vb + kResData)) + in.offset));
-    float lo = 1e30f, hi = -1e30f;
+    float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
     for (uint32_t i = 0; i < d.count; i++) {
-        float x;
-        std::memcpy(&x, src + size_t(DrawVertex(s, d, i)) * stride, 4);
-        lo = std::min(lo, x);
-        hi = std::max(hi, x);
+        float at[2];
+        std::memcpy(at, src + size_t(DrawVertex(s, d, i)) * stride, sizeof at);
+        for (int c = 0; c < 2; c++) {
+            lo[c] = std::min(lo[c], at[c]);
+            hi[c] = std::max(hi[c], at[c]);
+        }
     }
-    out.x_min = lo;
-    out.x_max = hi;
+    out.x_min = lo[0];
+    out.x_max = hi[0];
+    out.y_min = lo[1];
+    out.y_max = hi[1];
 }
 
 bool AssembleRaw(const State& s, const Inputs& inputs, const DrawRange& d, Assembled& out) {
@@ -478,7 +482,7 @@ bool Assemble(const State& s, uint32_t prim, uint32_t start, uint32_t count, con
     int nregs = CollectRegs(s, *layout, regs, out);
     if (!nregs) return false;
     Inputs inputs = {*layout, regs, nregs};
-    if (out.pretransformed) ScreenXRange(s, *layout, d, out);
+    if (out.pretransformed) ScreenRange(s, *layout, d, out);
 
     // the guest's own vertices when the input assembler can read every element of them
     bool raw = RawReadable(s, inputs);

@@ -17,6 +17,7 @@
 #include "app/app.h"
 #include "audio/audio.h"
 #include "core/log.h"
+#include "gpu/stereo.h"
 
 namespace app {
 
@@ -24,9 +25,13 @@ namespace {
 
 const char* kModes[] = {"fullscreen", "borderless", "windowed"};
 
+const char* kStereoModes[stereo::kModes] = {"off", "sbs", "sbs_full", "ou", "ou_full", "leiasr"};
+
 std::filesystem::path File() { return ExeDir() / kGame.settings; }
 
 }  // namespace
+
+const char* StereoModeName(uint32_t mode) { return kStereoModes[mode < stereo::kModes ? mode : 0]; }
 
 Settings& Get() {
     static Settings s;
@@ -67,6 +72,14 @@ void Load() {
     s.fxaa = t["fxaa"].value_or(s.fxaa);
     s.fsr = t["fsr"].value_or(s.fsr);
     s.sharpening = std::min(t["sharpening"].value_or(s.sharpening), 100u);
+    std::string stereo_mode = t["stereo_mode"].value_or(std::string(StereoModeName(s.stereo_mode)));
+    for (uint32_t i = 0; i < stereo::kModes; i++)
+        if (stereo_mode == kStereoModes[i]) s.stereo_mode = i;
+    s.stereo_separation = std::min(t["stereo_separation"].value_or(s.stereo_separation), 100u);
+    s.stereo_convergence = std::clamp(t["stereo_convergence"].value_or(s.stereo_convergence), 1u, 1000u);
+    s.stereo_auto_convergence = t["stereo_auto_convergence"].value_or(s.stereo_auto_convergence);
+    s.stereo_hud_depth = std::min(t["stereo_hud_depth"].value_or(s.stereo_hud_depth), 100u);
+    s.stereo_swap_eyes = t["stereo_swap_eyes"].value_or(s.stereo_swap_eyes);
     s.original_aspect = t["original_aspect"].value_or(s.original_aspect);
     s.fit_hud = t["fit_hud"].value_or(s.fit_hud);
     s.upscale_videos = t["upscale_videos"].value_or(s.upscale_videos);
@@ -118,6 +131,12 @@ toml::table Table() {
                   {"fxaa", s.fxaa},
                   {"fsr", s.fsr},
                   {"sharpening", int64_t(s.sharpening)},
+                  {"stereo_mode", StereoModeName(s.stereo_mode)},
+                  {"stereo_separation", int64_t(s.stereo_separation)},
+                  {"stereo_convergence", int64_t(s.stereo_convergence)},
+                  {"stereo_auto_convergence", s.stereo_auto_convergence},
+                  {"stereo_hud_depth", int64_t(s.stereo_hud_depth)},
+                  {"stereo_swap_eyes", s.stereo_swap_eyes},
                   {"original_aspect", s.original_aspect},
                   {"fit_hud", s.fit_hud},
                   {"upscale_videos", s.upscale_videos},
@@ -199,15 +218,26 @@ Mode CachedOutput() {
     return mode;
 }
 
+namespace {
+// one eye's part of the output: half of it in the full side by side and over under modes
+Mode ViewOutput() {
+    Mode m = CachedOutput();
+    uint32_t mode = Get().stereo_mode;
+    if (mode == stereo::kSideBySideFull) m.width /= 2;
+    if (mode == stereo::kOverUnderFull) m.height /= 2;
+    return m;
+}
+}  // namespace
+
 // asked per frame and per HUD quad: CachedOutput costs a monitor lookup, the registry only on a change
 bool Widescreen() {
     if (Get().original_aspect) return false;
-    Mode m = CachedOutput();
+    Mode m = ViewOutput();
     return m.width * 2 >= m.height * 3;  // 3:2 or wider
 }
 
 float PresentAspect() {
-    Mode m = CachedOutput();
+    Mode m = ViewOutput();
     if (!m.height || !Widescreen()) return 4.0f / 3.0f;
     return std::clamp(float(m.width) / float(m.height), 16.0f / 9.0f, 32.0f / 9.0f);
 }
@@ -244,7 +274,7 @@ std::string TakeNote() {
 }
 
 float RenderScale(uint32_t guest_height) {
-    float h = CachedOutput().height * (Get().render_percent / 100.0f);
+    float h = ViewOutput().height * (Get().render_percent / 100.0f);
     return guest_height ? std::max(h / guest_height, 0.1f) : 1.0f;
 }
 
