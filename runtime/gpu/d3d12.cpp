@@ -997,6 +997,9 @@ private:
     uint32_t stereo_mode_ = stereo::kOff;  // as last applied
     float convergence_ = 0;   // the distance on the screen now
     bool menu_ = false;       // the frame's 2D covered the whole width: what follows is a menu, not markers
+    uint32_t anchor_seen_ = ~0u;  // State::anchor_count when the 2D since began
+    uint32_t pieces_since_ = 0;   // small 2D draws since the title last placed a marker
+    float anchor_w_ = 0;          // the draw's marker distance, found for the left eye
     std::unique_ptr<leiasr::Weaver> weaver_;
     ID3D12Resource* weaver_input_ = nullptr;  // post_[kPostPair]'s texture as the weaver last got it
     bool on_3d_display_ = true;
@@ -3286,12 +3289,16 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
 namespace {
 constexpr float kLargestMarker = 96;  // pixels of the title's frame
 
-// the distance of the point in the world a small piece of 2D marks (a target's bracket, the aim point), 0 for none
+// the distance of the point in the world a small piece of 2D marks (a target's bracket), 0 for none. Only the points
+// of the title's latest placement count: it draws a marker right after placing it, while other 2D near a target (a
+// message box's tiles over it) comes later, and must keep its place
 float AnchorDistance(const State& s, const Assembled& a) {
     constexpr float kReach = 32;  // pixels of the title's frame
     if (a.x_max - a.x_min > kLargestMarker || a.y_max - a.y_min > kLargestMarker) return 0;
     float best = kReach, w = 0;
-    for (const stereo::Anchor& p : s.anchors) {
+    uint32_t first = std::max(s.anchor_first, s.anchor_count - std::min<uint32_t>(s.anchor_count, stereo::kAnchors));
+    for (uint32_t i = first; i < s.anchor_count; i++) {
+        const stereo::Anchor& p = s.anchors[i % stereo::kAnchors];
         if (p.w <= 0) continue;
         float gap = std::max({a.x_min - p.x, p.x - a.x_max, a.y_min - p.y, p.y - a.y_max, 0.0f});
         if (gap < best) {
@@ -3332,14 +3339,26 @@ void D3D12Backend::FillStereoConstants(const State& s, const Assembled& a, const
         return;
     }
     // a marker goes as deep as what it marks: at the screen's depth it would be seen double over a target far behind it
-    float w = menu_ ? 0 : AnchorDistance(s, a);
+    // the pieces of a marker follow its placement at once, one after another: a few small draws, ended by the first
+    // that marks nothing. Matched once for both eyes
+    constexpr uint32_t kMarkerPieces = 8;
+    if (!eye_) {
+        if (s.anchor_count != anchor_seen_) {
+            anchor_seen_ = s.anchor_count;
+            pieces_since_ = 0;
+        }
+        anchor_w_ = menu_ || pieces_since_ >= kMarkerPieces ? 0 : AnchorDistance(s, a);
+        pieces_since_ = anchor_w_ > 0 ? pieces_since_ + 1 : kMarkerPieces;
+    }
+    float w = anchor_w_;
     // the crosshair, a square in the very middle over a scene, is aimed at what is far away
     bool aim = near_.key && !menu_ && a.x_max - a.x_min <= kLargestMarker &&
                std::fabs((a.x_max - a.x_min) - (a.y_max - a.y_min)) <= 1 && std::fabs(a.x_min + a.x_max - float(size.w)) <= 2 &&
                std::fabs(a.y_min + a.y_max - float(size.h)) <= 2;
     c.stereo[2] = w > 0 ? move * (1 - convergence_ / w) : aim ? move : move * float(set.stereo_hud_depth) / 100;
     if (cap_ && !eye_)
-        fprintf(cap_, "     2D %.0f..%.0f x %.0f..%.0f distance %.1f\n", a.x_min, a.x_max, a.y_min, a.y_max, w);
+        fprintf(cap_, "     2D %.0f..%.0f x %.0f..%.0f distance %.1f (placement %u)\n", a.x_min, a.x_max, a.y_min,
+                a.y_max, w, s.anchor_count);
 }
 
 // one draw into one eye's targets

@@ -190,6 +190,7 @@ struct State {
     // the points of the world this frame's 2D was last placed over, a ring; for stereoscopic 3D alone
     std::array<stereo::Anchor, stereo::kAnchors> anchors{};
     uint32_t anchor_count = 0;
+    uint32_t anchor_first = 0;  // where the points of the latest placement start
 };
 
 }  // namespace gpu
