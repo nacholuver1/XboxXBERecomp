@@ -6,6 +6,7 @@
 
 #include "app/app.h"
 #include "core/input.h"
+#include "gpu/xr.h"
 #include "kernel/kernel.h"
 
 #ifndef NOMINMAX
@@ -190,6 +191,9 @@ void Relaunch(const char* exe) {
     wchar_t pads[16];
     swprintf(pads, 16, L"%X", unsigned(input::ConnectedPorts()));
     SetEnvironmentVariableW(input::kRelaunchPads, pads);
+    wchar_t me[16];
+    swprintf(me, 16, L"%lu", GetCurrentProcessId());
+    SetEnvironmentVariableW(kRelaunchParent, me);
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
     if (CreateProcessW(path.c_str(), line.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, nullptr, &si, &pi)) {
@@ -199,13 +203,18 @@ void Relaunch(const char* exe) {
         g_relaunching = true;
         ResumeThread(pi.hThread);
         HANDLE wait[] = {ready, pi.hProcess};
-        if (ready) WaitForMultipleObjects(2, wait, FALSE, 15000);
+        ULONGLONG t0 = GetTickCount64();
+        DWORD waited = ready ? WaitForMultipleObjects(2, wait, FALSE, 15000) : WAIT_FAILED;
+        LOGR("relaunch: waited %llu ms for the new instance (%s)", (unsigned long long)(GetTickCount64() - t0),
+             waited == WAIT_OBJECT_0 ? "first frames shown" : waited == WAIT_OBJECT_0 + 1 ? "it exited" : "timed out");
+        logx::Flush();
         if (ready) ::CloseHandle(ready);
         ::CloseHandle(pi.hThread);
         ::CloseHandle(pi.hProcess);
     } else {
         LOGE("relaunch: cannot start %s.exe (%lu)", exe, GetLastError());
     }
+    xr::StopForExit();  // a live headset session makes the process's exit slow, and the new instance waits for it
     std::_Exit(0);
 }
 

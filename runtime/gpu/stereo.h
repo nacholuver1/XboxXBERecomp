@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 
 // Stereoscopic 3D: every draw runs once per eye into targets of that eye's own, through an off-axis camera moved
@@ -13,8 +14,12 @@ enum Mode : uint32_t {
     kOverUnder,
     kOverUnderFull,
     kLeiaSR,          // woven for a glasses-free display (gpu/leiasr.h)
+    kOpenXR,          // a screen floating in front of a headset, one quad layer per eye (gpu/xr.h)
     kModes,
 };
+
+// asked for by a key, taken by the OpenXR output: the screen goes in front of the headset again
+inline std::atomic<bool> g_xr_recenter{false};
 
 // on the render thread, updated between frames: the title's frames are drawn for two eyes
 inline bool g_on = false;

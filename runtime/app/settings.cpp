@@ -18,6 +18,9 @@
 #include "audio/audio.h"
 #include "core/log.h"
 #include "gpu/stereo.h"
+#include "gpu/xr.h"
+
+static_assert(stereo::kOpenXR == 6, "Settings::Separation() in app.h names the OpenXR mode by its number");
 
 namespace app {
 
@@ -25,7 +28,7 @@ namespace {
 
 const char* kModes[] = {"fullscreen", "borderless", "windowed"};
 
-const char* kStereoModes[stereo::kModes] = {"off", "sbs", "sbs_full", "ou", "ou_full", "leiasr"};
+const char* kStereoModes[stereo::kModes] = {"off", "sbs", "sbs_full", "ou", "ou_full", "leiasr", "openxr"};
 
 std::filesystem::path File() { return ExeDir() / kGame.settings; }
 
@@ -76,10 +79,13 @@ void Load() {
     for (uint32_t i = 0; i < stereo::kModes; i++)
         if (stereo_mode == kStereoModes[i]) s.stereo_mode = i;
     s.stereo_separation = std::min(t["stereo_separation"].value_or(s.stereo_separation), 100u);
+    s.xr_separation = std::min(t["xr_separation"].value_or(s.xr_separation), 100u);
     s.stereo_convergence = std::clamp(t["stereo_convergence"].value_or(s.stereo_convergence), 1u, 1000u);
     s.stereo_auto_convergence = t["stereo_auto_convergence"].value_or(s.stereo_auto_convergence);
     s.stereo_hud_depth = std::min(t["stereo_hud_depth"].value_or(s.stereo_hud_depth), 100u);
     s.stereo_swap_eyes = t["stereo_swap_eyes"].value_or(s.stereo_swap_eyes);
+    s.xr_screen_width = std::clamp(t["xr_screen_width"].value_or(s.xr_screen_width), 100u, 1000u);
+    s.xr_distance = std::clamp(t["xr_distance"].value_or(s.xr_distance), 100u, 1000u);
     s.original_aspect = t["original_aspect"].value_or(s.original_aspect);
     s.fit_hud = t["fit_hud"].value_or(s.fit_hud);
     s.upscale_videos = t["upscale_videos"].value_or(s.upscale_videos);
@@ -133,10 +139,13 @@ toml::table Table() {
                   {"sharpening", int64_t(s.sharpening)},
                   {"stereo_mode", StereoModeName(s.stereo_mode)},
                   {"stereo_separation", int64_t(s.stereo_separation)},
+                  {"xr_separation", int64_t(s.xr_separation)},
                   {"stereo_convergence", int64_t(s.stereo_convergence)},
                   {"stereo_auto_convergence", s.stereo_auto_convergence},
                   {"stereo_hud_depth", int64_t(s.stereo_hud_depth)},
                   {"stereo_swap_eyes", s.stereo_swap_eyes},
+                  {"xr_screen_width", int64_t(s.xr_screen_width)},
+                  {"xr_distance", int64_t(s.xr_distance)},
                   {"original_aspect", s.original_aspect},
                   {"fit_hud", s.fit_hud},
                   {"upscale_videos", s.upscale_videos},
@@ -225,6 +234,10 @@ Mode ViewOutput() {
     uint32_t mode = Get().stereo_mode;
     if (mode == stereo::kSideBySideFull) m.width /= 2;
     if (mode == stereo::kOverUnderFull) m.height /= 2;
+    if (mode == stereo::kOpenXR) {  // the headset's pictures have their own size, whatever the monitor's
+        m.width = xr::kEyeWidth;
+        m.height = xr::kEyeHeight;
+    }
     return m;
 }
 }  // namespace

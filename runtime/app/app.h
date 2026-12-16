@@ -32,6 +32,12 @@ struct Settings {
     bool stereo_auto_convergence = true;  // brought closer while something nearer would stand out of the screen
     uint32_t stereo_hud_depth = 0;    // the HUD's depth: 0 on the screen, 100 at the horizon
     bool stereo_swap_eyes = false;
+    uint32_t xr_screen_width = 320;   // OpenXR output: the floating screen's width, centimetres
+    uint32_t xr_distance = 250;       // and its distance from the player, centimetres
+    uint32_t xr_separation = 3;       // the eyes' depth in the headset (a monitor's setting is far too strong there)
+    // the depth setting of the output in use: stereo::kOpenXR (6) has its own
+    uint32_t& Separation() { return stereo_mode == 6 ? xr_separation : stereo_separation; }
+    uint32_t Separation() const { return stereo_mode == 6 ? xr_separation : stereo_separation; }
     bool original_aspect = false;    // 4:3 with bars at the sides on any output, the console told of a 4:3 TV
     bool fit_hud = true;             // wider than 4:3: 2D (HUD, menus) keeps its shape and 4:3 layout, centered
     bool upscale_videos = true;      // video frames and stills: bicubic and deinterlaced instead of bilinear
@@ -96,6 +102,7 @@ void OpenGameWindow(bool apply = true);  // any thread but the window thread's; 
 // relaunched: the previous instance keeps its window up until this one has shown its first frames (handover.cpp)
 bool StartHandover();   // window thread, at launch; true: the game window starts hidden
 bool HandingOver();
+bool PreviousInstanceGone();  // a relaunch's old process has exited (true when there was none)
 void FinishHandover();  // any thread but the window thread's: opens the game window, lets the old instance go
 
 // a short line for the player at the bottom of the screen, which the game's ui draws for a few seconds; a note posted

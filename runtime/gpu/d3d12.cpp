@@ -36,6 +36,7 @@
 #include "gpu/backend.h"
 #include "gpu/ext.h"
 #include "gpu/leiasr.h"
+#include "gpu/xr.h"
 #include "gpu/movies.h"
 #include "gpu/shaders.h"
 #include "gpu/stereo.h"
@@ -732,6 +733,7 @@ private:
     void ProbeNear();
     void UpdateConvergence();
     void DrawStereoFrame(Target* const eyes[2], uint32_t bi, D3D12_RESOURCE_STATES& bs, bool shot);
+    void PublishToHeadset(int left, int right);
     bool WeaveEyes(int left, int right, D3D12_CPU_DESCRIPTOR_HANDLE bb);
     uint32_t EnsureBlitSamplers();
     void DrawFullScreen(ID3D12PipelineState* pso, D3D12_GPU_VIRTUAL_ADDRESS cb, uint32_t srv_slot,
@@ -1002,6 +1004,8 @@ private:
     uint32_t pieces_since_ = 0;   // small 2D draws since the title last placed a marker
     float anchor_w_ = 0;          // the draw's marker distance, found for the left eye
     std::unique_ptr<leiasr::Weaver> weaver_;
+    std::unique_ptr<xr::Output> xr_;
+    bool xr_pending_ = false;  // the headset session is still to be opened (not while a relaunch hands over)  // the headset, in stereo::kOpenXR
     ID3D12Resource* weaver_input_ = nullptr;  // post_[kPostPair]'s texture as the weaver last got it
     bool on_3d_display_ = true;
     // the frame's depth buffer and what turns its depth into distance, then the nearest distance read back
@@ -3337,7 +3341,7 @@ void D3D12Backend::FillStereoConstants(const State& s, const Assembled& a, const
         return;
     }
     const app::Settings& set = app::Get();
-    float move = float(set.stereo_separation) / 1000 * (eye_ ? 1.0f : -1.0f);  // of half the width, at the horizon
+    float move = float(set.Separation()) / 1000 * (eye_ ? 1.0f : -1.0f);  // of half the width, at the horizon
     if (!a.pretransformed) {
         c.stereo[0] = move;
         // what is drawn without depth lies behind everything (the sky), however near the title models it
@@ -3967,11 +3971,31 @@ bool D3D12Backend::WeaveEyes(int left, int right, D3D12_CPU_DESCRIPTOR_HANDLE bb
     return woven;
 }
 
+// the two finished views into the newest mailbox set of the headset thread, which shows them on its own schedule
+void D3D12Backend::PublishToHeadset(int left, int right) {
+    xr::Output::Slot slot;
+    if (!xr_->Acquire(slot)) return;
+    queue_->Wait(slot.wait_fence, slot.wait_value);  // the headset thread's last read of this set is done
+    int eye_of[2] = {left, right};
+    for (int i = 0; i < 2; i++) {
+        Post& p = post_[eye_of[i]];
+        Transition(p.res.Get(), p.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION dl{slot.eye[i], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        D3D12_TEXTURE_COPY_LOCATION sl{p.res.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        cl_->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+    }
+    xr_->Commit(slot, fence_.Get(), fence_value_ + 1);  // what the next submit signals, as GetReport counts it
+}
+
 // each eye's view finished on its own (upscaling, sharpening, overlays), then both put into the backbuffer
 void D3D12Backend::DrawStereoFrame(Target* const eyes[2], uint32_t bi, D3D12_RESOURCE_STATES& bs, bool shot) {
     D3D12_CPU_DESCRIPTOR_HANDLE bb = Cpu(rtv_heap_.Get(), kRtvCount + bi, rtv_inc_);
     if (stereo_mode_ == stereo::kSideBySideFull) view_w_ = std::max(bb_w_ / 2, 1u);
     if (stereo_mode_ == stereo::kOverUnderFull) view_h_ = std::max(bb_h_ / 2, 1u);
+    if (stereo_mode_ == stereo::kOpenXR) {  // the headset gets its own size, whatever the window's
+        view_w_ = xr::kEyeWidth;
+        view_h_ = xr::kEyeHeight;
+    }
     BuildUi();
     for (int eye = 0; eye < 2; eye++) {
         Post& p = post_[kPostEye + eye];
@@ -3991,6 +4015,7 @@ void D3D12Backend::DrawStereoFrame(Target* const eyes[2], uint32_t bi, D3D12_RES
     bool swap = app::Get().stereo_swap_eyes;
     int left = kPostEye + (swap ? 1 : 0), right = kPostEye + (swap ? 0 : 1);
     frame_box_ = {0, 0, 0, bb_w_, bb_h_, 1};
+    if (stereo_mode_ == stereo::kOpenXR && xr_) PublishToHeadset(left, right);
     if (stereo_mode_ == stereo::kLeiaSR && on_3d_display_) {
         if (WeaveEyes(left, right, bb)) {
             // the woven pixels only make sense on the display: a screenshot is the pair it was made from
@@ -4005,7 +4030,7 @@ void D3D12Backend::DrawStereoFrame(Target* const eyes[2], uint32_t bi, D3D12_RES
         app::PostNote("LeiaSR stopped working: shown in 2D");
     }
     // half of the output for each eye, squeezed or whole; the left eye's everywhere when there is no weaver
-    bool halves = stereo_mode_ != stereo::kLeiaSR;
+    bool halves = stereo_mode_ != stereo::kLeiaSR && stereo_mode_ != stereo::kOpenXR;  // the window shows the left eye alone
     bool over_under = stereo_mode_ == stereo::kOverUnder || stereo_mode_ == stereo::kOverUnderFull;
     bool squeezed = stereo_mode_ == stereo::kSideBySide || stereo_mode_ == stereo::kOverUnder;
     float w = float(bb_w_) / (halves && !over_under ? 2 : 1), h = float(bb_h_) / (halves && over_under ? 2 : 1);
@@ -4332,12 +4357,14 @@ void D3D12Backend::ApplyStereo() {
     constexpr uint64_t kDisplayCheckEvery = 30;  // presents
     uint32_t mode = app::Get().stereo_mode;
     if (mode != stereo_mode_) {
-        if (weaver_) {
-            Flush();  // the GPU is done with what the weaver holds
+        if (weaver_ || xr_) {
+            Flush();  // the GPU is done with what the weaver holds, and the headset's copies are queued behind it
             weaver_.reset();
+            xr_.reset();
         }
         weaver_input_ = nullptr;
         stereo_mode_ = mode;
+        xr_pending_ = mode == stereo::kOpenXR;
         if (mode == stereo::kLeiaSR) {
             std::string error;
             weaver_ = leiasr::Create(dev_.Get(), app::Window(), error);
@@ -4349,7 +4376,26 @@ void D3D12Backend::ApplyStereo() {
         }
         LOGR("stereo: %s", app::StereoModeName(mode));
     }
-    bool on = mode != stereo::kOff && (mode != stereo::kLeiaSR || weaver_);
+    // a relaunched game opens its headset session only once the previous instance has left: with two sessions the
+    // runtime gives the headset back to its home screen when the old one exits, and the new one stays unseen
+    if (xr_pending_ && !app::HandingOver() && app::PreviousInstanceGone()) {
+        xr_pending_ = false;
+        std::string error;
+        xr_ = xr::Create(dev_.Get(), error);
+        if (!xr_) {
+            LOGW("stereo: %s", error.c_str());
+            app::PostNote(error);
+        } else {
+            LOGR("stereo: headset ready, runtime %s", xr_->RuntimeName().c_str());
+        }
+    }
+    if (xr_ && !xr_->Alive()) {
+        Flush();
+        xr_.reset();
+        app::PostNote("VR headset stopped: shown in 2D (press F11 twice to try again)");
+    }
+    if (xr_ && stereo::g_xr_recenter.exchange(false)) xr_->Recenter();
+    bool on = mode != stereo::kOff && (mode != stereo::kLeiaSR || weaver_) && (mode != stereo::kOpenXR || xr_);
     if (weaver_ && presents_ % kDisplayCheckEvery == 0) on_3d_display_ = weaver_->OnDisplay();
     if (stereo::g_on && !on) {
         for (auto it = targets_.begin(); it != targets_.end();) {

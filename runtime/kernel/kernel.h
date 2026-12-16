@@ -212,6 +212,7 @@ const std::string& KeptPicture();
 // A relaunch hands over without a gap: the new instance's window opens once it has presented, then it signals this
 // event and the old instance, waiting in Relaunch with its window still up, exits.
 std::wstring HandoverEvent(unsigned long process);
+inline constexpr wchar_t kRelaunchParent[] = L"XBE_RELAUNCH_PARENT";  // the old instance's process id, for the new one
 inline std::atomic<bool> g_relaunching{false};
 
 using KernelFn = void (*)(X86Context& ctx, uint8_t* base);
