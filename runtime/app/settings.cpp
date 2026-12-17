@@ -85,6 +85,14 @@ void Load() {
     s.stereo_hud_depth = std::min(t["stereo_hud_depth"].value_or(s.stereo_hud_depth), 100u);
     s.stereo_swap_eyes = t["stereo_swap_eyes"].value_or(s.stereo_swap_eyes);
     s.xr_screen_width = std::clamp(t["xr_screen_width"].value_or(s.xr_screen_width), 100u, 1000u);
+    s.xr_head_look = t["xr_head_look"].value_or(s.xr_head_look);
+    s.xr_level_horizon = t["xr_level_horizon"].value_or(s.xr_level_horizon);
+    s.xr_hud_scale = std::clamp(t["xr_hud_scale"].value_or(s.xr_hud_scale), 30u, 100u);
+    s.xr_hud_lock = t["xr_hud_lock"].value_or(s.xr_hud_lock);
+    s.xr_camera_back = std::clamp(t["xr_camera_back"].value_or(s.xr_camera_back), 0u, 100u);
+    s.xr_boost_effect = t["xr_boost_effect"].value_or(s.xr_boost_effect);
+    s.xr_eye_height = std::clamp(t["xr_eye_height"].value_or(s.xr_eye_height), 720u, 2160u);
+    s.xr_fov = std::clamp(t["xr_fov"].value_or(s.xr_fov), 60u, 140u);
     s.xr_distance = std::clamp(t["xr_distance"].value_or(s.xr_distance), 100u, 1000u);
     s.original_aspect = t["original_aspect"].value_or(s.original_aspect);
     s.fit_hud = t["fit_hud"].value_or(s.fit_hud);
@@ -146,6 +154,14 @@ toml::table Table() {
                   {"stereo_swap_eyes", s.stereo_swap_eyes},
                   {"xr_screen_width", int64_t(s.xr_screen_width)},
                   {"xr_distance", int64_t(s.xr_distance)},
+                  {"xr_head_look", s.xr_head_look},
+                  {"xr_level_horizon", s.xr_level_horizon},
+                  {"xr_hud_scale", int64_t(s.xr_hud_scale)},
+                  {"xr_hud_lock", s.xr_hud_lock},
+                  {"xr_camera_back", int64_t(s.xr_camera_back)},
+                  {"xr_boost_effect", s.xr_boost_effect},
+                  {"xr_eye_height", int64_t(s.xr_eye_height)},
+                  {"xr_fov", int64_t(s.xr_fov)},
                   {"original_aspect", s.original_aspect},
                   {"fit_hud", s.fit_hud},
                   {"upscale_videos", s.upscale_videos},
@@ -235,8 +251,8 @@ Mode ViewOutput() {
     if (mode == stereo::kSideBySideFull) m.width /= 2;
     if (mode == stereo::kOverUnderFull) m.height /= 2;
     if (mode == stereo::kOpenXR) {  // the headset's pictures have their own size, whatever the monitor's
-        m.width = xr::kEyeWidth;
-        m.height = xr::kEyeHeight;
+        m.width = xr::EyeWidth();
+        m.height = xr::EyeHeight();
     }
     return m;
 }

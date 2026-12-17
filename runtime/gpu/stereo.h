@@ -20,6 +20,22 @@ enum Mode : uint32_t {
 
 // asked for by a key, taken by the OpenXR output: the screen goes in front of the headset again
 inline std::atomic<bool> g_xr_recenter{false};
+// a test of the headset's world layer (F5 in VR): how far each eye's field of view is shifted for the off-axis shear, in
+// whole shears: 1 as drawn, 0 not shifted, -1 the other way
+inline std::atomic<int> g_xr_shift{1};
+// the headset draws each eye with its own, off-centre field of view whatever a layer says (Meta's PC runtime), so the world
+// pictures are made for it: how far each eye's picture is shifted for that, in clip units at the horizon, and when it was
+// last set (steady clock, milliseconds; a picture that is not a head-turned world picture has none)
+inline std::atomic<float> g_xr_native[2]{0.0f, 0.0f};
+inline std::atomic<int64_t> g_xr_native_ms{0};
+// a trim of that shift, left right, for the eyes' real distance (Ctrl+F10 in VR)
+inline std::atomic<float> g_xr_trim{0.0f};
+// where the plane's forward direction lies in the head-turned picture, in half pictures from the middle (x right, y down),
+// and when it was set: the fixed HUD follows it, so that it stays with the plane while the head turns
+inline std::atomic<float> g_xr_hud[2]{0.0f, 0.0f};
+inline std::atomic<int64_t> g_xr_hud_ms{0};
+// a test: the world drawn this many times wider and taller than the headset says it shows (Ctrl+F6 in VR)
+inline std::atomic<float> g_xr_zoom{1.0f};
 
 // on the render thread, updated between frames: the title's frames are drawn for two eyes
 inline bool g_on = false;

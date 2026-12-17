@@ -999,6 +999,7 @@ private:
     uint64_t tick_ = 0;       // Target::tick
     uint32_t stereo_mode_ = stereo::kOff;  // as last applied
     float convergence_ = 0;   // the distance on the screen now
+    bool skip_draw_ = false;  // FillStereoConstants: this draw is left out (the boost lens in the headset)
     bool menu_ = false;       // the frame's 2D covered the whole width: what follows is a menu, not markers
     uint32_t anchor_seen_ = ~0u;  // State::anchor_count when the 2D since began
     uint32_t pieces_since_ = 0;   // small 2D draws since the title last placed a marker
@@ -2746,6 +2747,10 @@ void FillTransformConstants(const State& s, GuestExtent size, DrawConstants& c) 
     MatMul(s.transforms[kTsWorld].data(), s.transforms[kTsView].data(), wv);
     MatMul(wv, s.transforms[kTsProjection].data(), wvp);
     const auto& v = s.viewport;
+    {   // the field of view the title projects with (head look needs it: docs/openxr-phase2-design.md)
+        const float* pm = s.transforms[kTsProjection].data();
+        LOG_FIRST(24, "projection m00 %.4f m11 %.4f m22 %.4f m23 %.4f viewport %ux%u", pm[0], pm[5], pm[10], pm[11], v.w, v.h);
+    }
     float sx = float(v.w) / gw;
     float sy = float(v.h) / gh;
     float ox = (2.0f * v.x + v.w) / gw - 1;
@@ -3254,6 +3259,8 @@ State SpriteStageZero(const State& s) {
 void HudFit(const Assembled& a, GuestExtent size, const DrawTextures& stages, float hud[4]) {
     hud[0] = 1;
     hud[1] = 0;
+    hud[2] = 1;  // the y scale and offset: only the headset pulls the HUD in vertically
+    hud[3] = 0;
     if (!a.pretransformed || !app::Get().fit_hud || size.w * 3 != size.h * 4) return;
     for (int i = 0; i < 4; i++)
         if (stages.rt[i] && !stages.info[i].shadow) return;
@@ -3310,9 +3317,9 @@ constexpr float kLargestMarker = 96;  // pixels of the title's frame
 // the distance of the point in the world a small piece of 2D marks (a target's bracket), 0 for none. Only the points
 // of the title's latest placement count: it draws a marker right after placing it, while other 2D near a target (a
 // message box's tiles over it) comes later, and must keep its place
-float AnchorDistance(const State& s, const Assembled& a) {
+float AnchorDistance(const State& s, const Assembled& a, float largest = kLargestMarker) {
     constexpr float kReach = 32;  // pixels of the title's frame
-    if (a.x_max - a.x_min > kLargestMarker || a.y_max - a.y_min > kLargestMarker) return 0;
+    if (a.x_max - a.x_min > largest || a.y_max - a.y_min > largest) return 0;
     float best = kReach, w = 0;
     uint32_t first = std::max(s.anchor_first, s.anchor_count - std::min<uint32_t>(s.anchor_count, stereo::kAnchors));
     for (uint32_t i = first; i < s.anchor_count; i++) {
@@ -3342,16 +3349,34 @@ void D3D12Backend::FillStereoConstants(const State& s, const Assembled& a, const
     }
     const app::Settings& set = app::Get();
     float move = float(set.Separation()) / 1000 * (eye_ ? 1.0f : -1.0f);  // of half the width, at the horizon
+    // a head-turned world picture is made for the headset eye's own field of view: all of the picture moves with it
+    float native = 0;
+    bool head_world = false;
+    if (set.stereo_mode == stereo::kOpenXR) {
+        int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (now - stereo::g_xr_native_ms.load() < 250) {
+            native = stereo::g_xr_native[eye_ ? 1 : 0].load();
+            head_world = true;
+        }
+    }
     if (!a.pretransformed) {
-        c.stereo[0] = move;
+        c.stereo[0] = move + native;
         // what is drawn without depth lies behind everything (the sky), however near the title models it
         c.stereo[1] = k.zen ? -move * convergence_ : 0;
         return;
     }
     c.stereo[3] = 1;
+    c.stereo[2] = native;
     // pictures over the whole screen, and effects that draw a piece of the frame back where it was, stay in place
     for (int i = 0; i < 4; i++)
-        if (stages.rt[i] && !stages.info[i].shadow) return;
+        if (stages.rt[i] && !stages.info[i].shadow) {
+            // a piece of the frame drawn back over the plane: the afterburner's lens, very distracting in a headset
+            if (head_world && !set.xr_boost_effect && a.x_max - a.x_min < 0.9f * float(size.w) && !menu_) {
+                skip_draw_ = true;
+                LOG_FIRST(8, "xr: draw left out: reads a rendered picture, %.0f..%.0f x %.0f..%.0f", a.x_min, a.x_max, a.y_min, a.y_max);
+            }
+            return;
+        }
     if (a.x_max - a.x_min >= 0.9f * float(size.w)) {
         menu_ = true;
         return;
@@ -3373,7 +3398,28 @@ void D3D12Backend::FillStereoConstants(const State& s, const Assembled& a, const
     bool aim = near_.key && !menu_ && a.x_max - a.x_min <= kLargestMarker &&
                std::fabs((a.x_max - a.x_min) - (a.y_max - a.y_min)) <= 1 && std::fabs(a.x_min + a.x_max - float(size.w)) <= 2 &&
                std::fabs(a.y_min + a.y_max - float(size.h)) <= 2;
-    c.stereo[2] = w > 0 ? move * (1 - convergence_ / w) : aim ? move : move * float(set.stereo_hud_depth) / 100;
+    c.stereo[2] = native + (w > 0 ? move * (1 - convergence_ / w) : aim ? move : move * float(set.stereo_hud_depth) / 100);
+    // in the headset the picture's edges are out of sight: the fixed HUD (not a marker, not the crosshair) is drawn
+    // smaller about the middle of the frame, in x on top of fit_hud's narrowing
+    // the aiming ring grows and shrinks past the marker size: any piece up to 200 pixels on a placement stays with the world
+    if (head_world && w <= 0 && !aim && AnchorDistance(s, a, 200) <= 0) {
+        if (set.xr_hud_scale < 100) {
+            float sc = float(std::clamp(set.xr_hud_scale, 30u, 100u)) / 100;
+            float kx = c.hud[0] * sc;
+            c.hud[0] = kx;
+            c.hud[1] = float(size.w) / 2 * (1 - kx);
+            c.hud[2] = sc;
+            c.hud[3] = float(size.h) / 2 * (1 - sc);
+        }
+        // the HUD stays with the plane: moved to where the plane's forward direction lies in the turned picture
+        if (set.xr_hud_lock) {
+            int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (now - stereo::g_xr_hud_ms.load() < 250) {
+                c.hud[1] += stereo::g_xr_hud[0].load() * float(size.w) / 2;
+                c.hud[3] += stereo::g_xr_hud[1].load() * float(size.h) / 2;
+            }
+        }
+    }
     if (cap_ && !eye_)
         fprintf(cap_, "     2D %.0f..%.0f x %.0f..%.0f distance %.1f (placement %u)\n", a.x_min, a.x_max, a.y_min,
                 a.y_max, w, s.anchor_count);
@@ -3415,7 +3461,9 @@ void D3D12Backend::DrawEye(const State& s, uint32_t prim, uint32_t count, const 
     SurfaceSize(bound_rt_ ? s.rt : s.zs, size.w, size.h);
     DrawConstants c{};
     HudFit(a, size, stages, c.hud);
+    skip_draw_ = false;
     FillStereoConstants(s, a, stages, k, size, c);
+    if (skip_draw_) return;
     UploadConstants(s, sh, k, stages, size, c);
     if (ext_) binds_ = {};
     if (stereo::g_on && !eye_) NoteProjection(s, sh, k, size, c);
@@ -3977,6 +4025,7 @@ void D3D12Backend::PublishToHeadset(int left, int right) {
     if (!xr_->Acquire(slot)) return;
     queue_->Wait(slot.wait_fence, slot.wait_value);  // the headset thread's last read of this set is done
     int eye_of[2] = {left, right};
+    if (stereo::g_xr_shift.load() == 2) eye_of[1] = eye_of[0];  // a test: the same picture in both eyes
     for (int i = 0; i < 2; i++) {
         Post& p = post_[eye_of[i]];
         Transition(p.res.Get(), p.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -3984,7 +4033,7 @@ void D3D12Backend::PublishToHeadset(int left, int right) {
         D3D12_TEXTURE_COPY_LOCATION sl{p.res.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
         cl_->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
     }
-    xr_->Commit(slot, fence_.Get(), fence_value_ + 1);  // what the next submit signals, as GetReport counts it
+    xr_->Commit(slot, fence_.Get(), fence_value_ + 1, presents_);  // what the next submit signals, as GetReport counts it
 }
 
 // each eye's view finished on its own (upscaling, sharpening, overlays), then both put into the backbuffer
@@ -3993,8 +4042,8 @@ void D3D12Backend::DrawStereoFrame(Target* const eyes[2], uint32_t bi, D3D12_RES
     if (stereo_mode_ == stereo::kSideBySideFull) view_w_ = std::max(bb_w_ / 2, 1u);
     if (stereo_mode_ == stereo::kOverUnderFull) view_h_ = std::max(bb_h_ / 2, 1u);
     if (stereo_mode_ == stereo::kOpenXR) {  // the headset gets its own size, whatever the window's
-        view_w_ = xr::kEyeWidth;
-        view_h_ = xr::kEyeHeight;
+        view_w_ = xr::EyeWidth();
+        view_h_ = xr::EyeHeight();
     }
     BuildUi();
     for (int eye = 0; eye < 2; eye++) {

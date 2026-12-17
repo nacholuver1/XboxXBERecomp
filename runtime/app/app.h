@@ -34,6 +34,14 @@ struct Settings {
     bool stereo_swap_eyes = false;
     uint32_t xr_screen_width = 320;   // OpenXR output: the floating screen's width, centimetres
     uint32_t xr_distance = 250;       // and its distance from the player, centimetres
+    bool xr_head_look = false;        // OpenXR: the head turns the view of the world (experimental, off keeps the floating screen)
+    bool xr_level_horizon = true;     // and the game camera's own roll is taken out, so only the head tilts the horizon
+    uint32_t xr_hud_scale = 60;       // VR head look: the fixed HUD is drawn this percent of the picture (100 = as the game draws it)
+    bool xr_hud_lock = false;         // VR head look: the HUD stays with the plane while the head turns (off: it follows the head)
+    uint32_t xr_camera_back = 12;     // VR head look: the chase camera pulled back by this many game units (the plane looks smaller)
+    bool xr_boost_effect = false;     // VR head look: the afterburner's lens effect is left out unless this is on
+    uint32_t xr_eye_height = 1800;    // VR: the height in pixels of each eye's picture (16:9); the game draws it at this size
+    uint32_t xr_fov = 100;            // the world picture's width in degrees
     uint32_t xr_separation = 3;       // the eyes' depth in the headset (a monitor's setting is far too strong there)
     // the depth setting of the output in use: stereo::kOpenXR (6) has its own
     uint32_t& Separation() { return stereo_mode == 6 ? xr_separation : stereo_separation; }

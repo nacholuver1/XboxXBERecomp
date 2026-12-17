@@ -27,6 +27,7 @@
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/simple_dirty.h"
+#include "gpu/xr.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 
@@ -184,6 +185,7 @@ public:
 
     void Present(const Surface& front) override {
         auto t = Clock::now();
+        xr::NoteFramePresented(presents_);  // what the headset's picture of this frame was drawn for (head look)
         Cmd c{Op::Present};
         c.s1 = front;
         c.s1.header = Header(front.header);

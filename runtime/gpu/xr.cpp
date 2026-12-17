@@ -16,9 +16,11 @@
 #include "third_party/openxr/openxr.h"
 #include "third_party/openxr/openxr_platform.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -27,10 +29,20 @@
 
 #include "app/app.h"
 #include "core/log.h"
+#include "gpu/stereo.h"
 
 using Microsoft::WRL::ComPtr;
 
 namespace xr {
+
+uint32_t EyeHeight() {
+    static const uint32_t h = std::clamp(app::Get().xr_eye_height, 720u, 2160u) / 2 * 2;
+    return h;
+}
+uint32_t EyeWidth() {
+    static const uint32_t w = EyeHeight() * 16 / 9 / 2 * 2;
+    return w;
+}
 namespace {
 
 constexpr int kSets = 4;  // newest, newest finished, being read by the headset thread, and one free to write
@@ -53,6 +65,8 @@ struct Api {
     PFN_xrCreateReferenceSpace CreateReferenceSpace = nullptr;
     PFN_xrDestroySpace DestroySpace = nullptr;
     PFN_xrLocateSpace LocateSpace = nullptr;
+    PFN_xrLocateViews LocateViews = nullptr;
+    PFN_xrGetViewConfigurationProperties GetViewConfigurationProperties = nullptr;
     PFN_xrEnumerateSwapchainFormats EnumerateSwapchainFormats = nullptr;
     PFN_xrCreateSwapchain CreateSwapchain = nullptr;
     PFN_xrDestroySwapchain DestroySwapchain = nullptr;
@@ -76,6 +90,17 @@ bool Fetch(const Api& a, XrInstance inst, const char* name, T& fn) {
 
 struct Quat {
     float x, y, z, w;
+};
+
+// what a world picture was drawn for: each eye's pose in the room, and the picture's extent
+struct WorldSample {
+    uint64_t seq = 0;  // frame index + 1, 0 = none
+    bool world = false;
+    float q[2][4] = {};
+    float p[2][3] = {};
+    float tan_x = 1, tan_y = 1;
+    XrFovf fov[2] = {};  // what the runtime says each eye sees: the pictures are made for it
+    float move = 0;  // the renderer's off-axis shear, clip units per eye, as it was when the camera was built (0 in a test)
 };
 
 class Impl;
@@ -120,9 +145,11 @@ public:
         return false;
     }
 
-    void Commit(const Slot& slot, ID3D12Fence* game_fence, uint64_t value) override {
+    void Commit(const Slot& slot, ID3D12Fence* game_fence, uint64_t value, uint64_t frame) override {
         if (slot.set < 0) return;
         std::lock_guard lock(mu_);
+        const WorldSample& w = ring_[frame % kRing];
+        sets_[slot.set].layer = w.seq == frame + 1 ? w : WorldSample{};
         sets_[slot.set].game_fence = game_fence;
         sets_[slot.set].game_value = value;
         sets_[slot.set].seq = ++published_;
@@ -142,7 +169,18 @@ public:
     }
 
     bool Alive() const override { return running_.load() && !failed_.load(); }
-    void Recenter() override { recenter_ = true; }
+    void Recenter() override {
+        recenter_ = true;
+        head_recenter_ = true;
+    }
+    bool SampleHead(float r[3][3], float* tan_x, float* tan_y);
+    void FramePresented(uint64_t n) {
+        std::lock_guard lock(mu_);
+        WorldSample w = pending_.fresh ? pending_.s : WorldSample{};
+        w.seq = n + 1;
+        ring_[n % kRing] = w;
+        pending_.fresh = false;
+    }
     const std::string& RuntimeName() const override { return runtime_; }
 
 private:
@@ -153,6 +191,7 @@ private:
         uint64_t last_read = 0;  // xr_fence_ value after the headset thread's last read
         uint64_t seq = 0;        // publication number, 0 = never written
         bool writing = false;    // handed to the game thread, not committed yet
+        WorldSample layer;       // what it was drawn for
     };
     static bool Finished(const Set& s) {
         if (!s.game_fence) return true;
@@ -169,6 +208,9 @@ private:
     void Loop();
     void HandleEvents();
     bool Frame();
+    bool GridFrame(const XrFrameState& fs, int mode);
+    bool MakeGrid();
+    bool MakeGridOne(int variant);
     void PlaceScreen(XrTime time);
     bool WaitXrFence(uint64_t value);
     bool WaitImage(XrSwapchain chain);
@@ -179,7 +221,7 @@ private:
     XrSystemId system_ = XR_NULL_SYSTEM_ID;
     XrSession session_ = XR_NULL_HANDLE;
     XrSpace local_ = XR_NULL_HANDLE, view_ = XR_NULL_HANDLE;
-    bool session_running_ = false;
+    std::atomic<bool> session_running_{false};
     Eye eyes_[2];
     DXGI_FORMAT swap_format_ = DXGI_FORMAT_UNKNOWN;
     std::string runtime_;
@@ -197,6 +239,25 @@ private:
     int latest_ = -1, reading_ = -1;
     uint64_t published_ = 0, submitted_ = 0, frames_ = 0, not_ready_ = 0, displayed_seq_ = 0;
     bool have_picture_ = false;  // both swapchains hold a released picture the compositor can show again
+
+    // head look: the newest sample of the game thread, per present, and the yaw the player recentred at
+    static constexpr uint64_t kRing = 16;
+    struct {
+        WorldSample s;
+        bool fresh = false;
+    } pending_;
+    WorldSample ring_[kRing];
+    WorldSample shown_;  // of the picture the headset shows now
+    std::atomic<int64_t> next_time_{0};  // the next display time the headset thread saw, for the pose the game reads
+    std::atomic<bool> head_recenter_{true};
+    float ref_yaw_ = 0;
+    float last_r_[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    bool have_head_ = false;
+    WorldSample last_ws_;
+    XrFovf grid_fov_[2] = {};
+    bool grid_native_ok_ = false;
+    ComPtr<ID3D12Resource> grid_[6];  // 0-3 centred crosses, 4 and 5 the left and right eye's straight ahead  // test pictures (mode 3 red cross, mode 4 green cross): a grid
+    bool focused_once_ = false;
 
     XrPosef pose_{{0, 0, 0, 1}, {0, 0, -2.5f}};
     bool placed_ = false;
@@ -246,7 +307,7 @@ bool Impl::Start(ID3D12Device* device, std::string& error) {
         return false;                                                                                       \
     }
     GET(DestroyInstance) GET(GetInstanceProperties) GET(GetSystem) GET(CreateSession) GET(DestroySession)
-    GET(BeginSession) GET(EndSession) GET(RequestExitSession) GET(PollEvent) GET(CreateReferenceSpace) GET(DestroySpace) GET(LocateSpace)
+    GET(BeginSession) GET(EndSession) GET(RequestExitSession) GET(PollEvent) GET(CreateReferenceSpace) GET(DestroySpace) GET(LocateSpace) GET(LocateViews) GET(GetViewConfigurationProperties)
     GET(EnumerateSwapchainFormats) GET(CreateSwapchain) GET(DestroySwapchain) GET(EnumerateSwapchainImages)
     GET(AcquireSwapchainImage) GET(WaitSwapchainImage) GET(ReleaseSwapchainImage) GET(WaitFrame) GET(BeginFrame) GET(EndFrame)
 #undef GET
@@ -257,6 +318,14 @@ bool Impl::Start(ID3D12Device* device, std::string& error) {
     XrInstanceProperties props{XR_TYPE_INSTANCE_PROPERTIES};
     if (XR_SUCCEEDED(api_.GetInstanceProperties(instance_, &props))) runtime_ = Str(props.runtimeName);
     LOGR("xr: runtime %s", runtime_.c_str());
+    if (const char* t = std::getenv("CS_XR_ZOOM")) {  // the world size test, from the start
+        stereo::g_xr_zoom = float(std::atof(t));
+        LOGR("xr: world size test %.2f from CS_XR_ZOOM", stereo::g_xr_zoom.load());
+    }
+    if (const char* t = std::getenv("CS_XR_TEST")) {  // a test of the world layer without keys (see stereo.h g_xr_shift)
+        stereo::g_xr_shift = std::atoi(t) == 34 ? 3 : std::atoi(t);
+        LOGR("xr: eye test mode %d from CS_XR_TEST", stereo::g_xr_shift.load());
+    }
 
     XrSystemGetInfo sgi{XR_TYPE_SYSTEM_GET_INFO};
     sgi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
@@ -325,8 +394,8 @@ bool Impl::Start(ID3D12Device* device, std::string& error) {
     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC td{};
     td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    td.Width = kEyeWidth;
-    td.Height = kEyeHeight;
+    td.Width = EyeWidth();
+    td.Height = EyeHeight();
     td.DepthOrArraySize = 1;
     td.MipLevels = 1;
     td.Format = kMailboxFormat;
@@ -340,6 +409,7 @@ bool Impl::Start(ID3D12Device* device, std::string& error) {
                 return false;
             }
 
+    if (std::getenv("CS_XR_TEST") && !MakeGrid()) LOGW("xr: the test grid could not be made");  // test pictures only on request: they cost ~90 MiB
     running_ = true;
     thread_ = std::thread([this] { Loop(); });
     return true;
@@ -369,8 +439,8 @@ bool Impl::MakeSwapchains(std::string& error) {
                         XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
         sc.format = int64_t(swap_format_);
         sc.sampleCount = 1;
-        sc.width = kEyeWidth;
-        sc.height = kEyeHeight;
+        sc.width = EyeWidth();
+        sc.height = EyeHeight();
         sc.faceCount = 1;
         sc.arraySize = 1;
         sc.mipCount = 1;
@@ -405,6 +475,10 @@ void Impl::HandleEvents() {
         if (ev.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             auto* s = reinterpret_cast<XrEventDataSessionStateChanged*>(&ev);
             LOGR("xr: session state %d", int(s->state));
+            if (s->state == XR_SESSION_STATE_FOCUSED && !focused_once_) {  // straight ahead is where the player looks when it starts
+                focused_once_ = true;
+                head_recenter_ = true;
+            }
             if (s->state == XR_SESSION_STATE_READY && !session_running_) {
                 XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
                 bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
@@ -442,6 +516,111 @@ void Impl::PlaceScreen(XrTime time) {
     placed_ = true;
 }
 
+// the head's rotation for the game's camera (game thread). The eyes' poses are what the layer is told the picture was
+// drawn for; the camera uses the first eye's orientation (the two are the same on a Quest)
+bool Impl::SampleHead(float r[3][3], float* out_tan_x, float* out_tan_y) {
+    int64_t t = next_time_;
+    if (!session_running_ || !t || failed_) return false;
+    XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+    li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    li.displayTime = t;
+    li.space = local_;
+    XrViewState vs{XR_TYPE_VIEW_STATE};
+    XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    uint32_t n = 0;
+    constexpr XrViewStateFlags kNeed = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
+    if (XR_FAILED(api_.LocateViews(session_, &li, &vs, 2, &n, views)) || n != 2 || (vs.viewStateFlags & kNeed) != kNeed) {
+        if (!have_head_) return false;
+        std::memcpy(r, last_r_, sizeof(last_r_));  // tracking blinked: hold the last turn and the pose it was drawn for
+        std::lock_guard lock(mu_);
+        pending_.s = last_ws_;
+        pending_.fresh = true;
+        *out_tan_x = last_ws_.tan_x;
+        *out_tan_y = last_ws_.tan_y;
+        return true;
+    }
+    const XrQuaternionf q = views[0].pose.orientation;
+    float x = q.x, y = q.y, z = q.z, w = q.w;
+    float len = std::sqrt(x * x + y * y + z * z + w * w);
+    if (len < 1e-3f) return false;
+    x /= len, y /= len, z /= len, w /= len;
+    // head to room, column vectors, right handed (x right, y up, -z forward)
+    float rh[3][3] = {{1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)},
+                      {2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)},
+                      {2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)}};
+    // where the head faces on the floor plane, for the recentre; looking straight up or down keeps the old reference
+    float fx = -rh[0][2], fz = -rh[2][2];
+    if (head_recenter_.load() && fx * fx + fz * fz > 0.04f) {
+        head_recenter_ = false;
+        ref_yaw_ = std::atan2(-fx, -fz);
+        LOGR("xr: head recentred (yaw %.0f degrees)", ref_yaw_ * 57.29578f);
+    }
+    float c = std::cos(-ref_yaw_), s = std::sin(-ref_yaw_);
+    const float ry[3][3] = {{c, 0, s}, {0, 1, 0}, {-s, 0, c}};  // the turn back by the reference yaw
+    float rel[3][3] = {};
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            for (int k = 0; k < 3; k++) rel[i][j] += ry[i][k] * rh[k][j];
+    // into the game's left handed view axes (z forward): the same turn with z flipped
+    const float flip[3] = {1, 1, -1};
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) last_r_[i][j] = r[i][j] = rel[i][j] * flip[i] * flip[j];
+    have_head_ = true;
+    {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            const XrQuaternionf a = views[0].pose.orientation, b = views[1].pose.orientation;
+            float d = std::fabs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w);
+            LOGR("xr: eye orientations differ by %.2f degrees, eyes %.1f mm apart",
+                 2 * std::acos(std::min(d, 1.0f)) * 57.29578f,
+                 1000 * std::sqrt(std::pow(views[1].pose.position.x - views[0].pose.position.x, 2) +
+                                  std::pow(views[1].pose.position.y - views[0].pose.position.y, 2) +
+                                  std::pow(views[1].pose.position.z - views[0].pose.position.z, 2)));
+        }
+    }
+    std::lock_guard lock(mu_);
+    WorldSample& ws = pending_.s;
+    ws.world = true;
+    for (int i = 0; i < 2; i++) {
+        // both pictures are drawn from the first eye's orientation: that is what the layer says (the headset turns the
+        // picture to each display's real orientation itself)
+        ws.q[i][0] = views[0].pose.orientation.x;
+        ws.q[i][1] = views[0].pose.orientation.y;
+        ws.q[i][2] = views[0].pose.orientation.z;
+        ws.q[i][3] = views[0].pose.orientation.w;
+        ws.p[i][0] = views[i].pose.position.x;
+        ws.p[i][1] = views[i].pose.position.y;
+        ws.p[i][2] = views[i].pose.position.z;
+    }
+    // the pictures are made for each eye's own field of view: one width and height for both (the camera is one), each eye's
+    // picture shifted by the renderer so that its frustum is that eye's
+    float half_w = 0, half_h = 0, shear[2];
+    for (int i = 0; i < 2; i++) {
+        const XrFovf& f = views[i].fov;
+        half_w += (std::tan(f.angleRight) - std::tan(f.angleLeft)) / 4;
+        half_h += (std::tan(f.angleUp) - std::tan(f.angleDown)) / 4;
+        ws.fov[i] = f;
+    }
+    if (!(half_w > 0.1f) || !(half_h > 0.1f)) return false;
+    const float zoom = stereo::g_xr_zoom.load();  // the picture is drawn wider about the point straight ahead
+    const float trim = stereo::g_xr_trim.load();
+    for (int i = 0; i < 2; i++) {
+        const XrFovf& f = views[i].fov;
+        shear[i] = -(std::tan(f.angleRight) + std::tan(f.angleLeft)) / (2 * half_w * zoom) * zoom + (i ? -trim : trim);
+        stereo::g_xr_native[i] = shear[i];
+    }
+    stereo::g_xr_native_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    *out_tan_x = ws.tan_x = half_w * zoom;
+    *out_tan_y = ws.tan_y = half_h * zoom;
+    // the shear this picture is drawn with; the test modes of F5: 0 not compensated, -1 the other way, 2 the same picture in both eyes
+    int shift = stereo::g_xr_shift.load();
+    ws.move = float(app::Get().Separation()) / 1000.0f * float(shift == 2 ? 0 : shift);
+    pending_.fresh = true;
+    last_ws_ = ws;
+    return true;
+}
+
 // true only when the headset queue has really finished value (a timeout or a removed device is not completion)
 bool Impl::WaitXrFence(uint64_t value) {
     for (int tries = 0; tries < 5; tries++) {
@@ -467,14 +646,214 @@ bool Impl::WaitImage(XrSwapchain chain) {
     return false;
 }
 
+// a test picture for the world layer without the game: lines every 120 pixels, a red centre cross, a yellow border
+bool Impl::MakeGrid() {
+    for (int v = 0; v < 4; v++) {
+        if (!MakeGridOne(v)) return false;
+    }
+    return true;
+}
+
+bool Impl::MakeGridOne(int variant) {
+    const uint32_t w = EyeWidth(), h = EyeHeight();
+    D3D12_HEAP_PROPERTIES dp{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD};
+    D3D12_RESOURCE_DESC td{};
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = w;
+    td.Height = h;
+    td.DepthOrArraySize = 1;
+    td.MipLevels = 1;
+    td.Format = kMailboxFormat;
+    td.SampleDesc.Count = 1;
+    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+    if (FAILED(dev_->CreateCommittedResource(&dp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                             IID_PPV_ARGS(&grid_[variant]))))
+        return false;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    UINT rows = 0;
+    UINT64 row_bytes = 0, total = 0;
+    dev_->GetCopyableFootprints(&td, 0, 1, 0, &fp, &rows, &row_bytes, &total);
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = total;
+    bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> upload;
+    uint8_t* map = nullptr;
+    if (FAILED(dev_->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                             IID_PPV_ARGS(&upload))) ||
+        FAILED(upload->Map(0, nullptr, reinterpret_cast<void**>(&map))))
+        return false;
+    for (uint32_t y = 0; y < h; y++) {
+        uint8_t* row = map + fp.Footprint.RowPitch * y;
+        for (uint32_t x = 0; x < w; x++) {
+            uint8_t b = 24, g = 24, r = 24;  // dark
+            // the picture's straight ahead for a headset eye of 52 degrees out, 45 in, 48 up, 50 down (variants 4 and 5, mode 7)
+            int cx = int(w / 2), cy = int(h / 2);
+            if (variant >= 4) {  // the picture's straight ahead for that eye's own native frustum, from the located fov
+                const XrFovf& f = grid_fov_[variant - 4];
+                float L = std::tan(f.angleLeft), R = std::tan(f.angleRight), U = std::tan(f.angleUp), D = std::tan(f.angleDown);
+                cx = int(w * (-L / (R - L)));
+                cy = int(h * (U / (U - D)));
+                // lines every 10 degrees of angle (not of pixels), so both eyes draw the same directions
+                float ah = std::atan(L + (R - L) * (x + 0.5f) / w) * 57.29578f, av = std::atan(U + (D - U) * (y + 0.5f) / h) * 57.29578f;
+                auto line = [](float a) { float m = std::fabs(std::fmod(a + 1000.0f, 10.0f)); return m < 0.25f || m > 9.75f; };
+                if (line(ah) || line(av)) b = g = r = 200;
+            }
+            int dx = int(x) - cx, dy = int(y) - cy;
+            if (variant < 4 && (x % 120 < 3 || y % 120 < 3)) b = g = r = 200;  // grid
+            if ((std::abs(dx) < 4 && std::abs(dy) < 160) || (std::abs(dy) < 4 && std::abs(dx) < 160)) {
+                // red, green, blue, cyan
+                b = (variant >= 2) ? 255 : 0;
+                g = (variant == 1 || variant == 3) ? 255 : 0;
+                r = (variant == 0 || variant >= 4) ? 255 : 0;
+            }
+            if (variant < 4 && (x < 8 || y < 8 || x >= w - 8 || y >= h - 8)) { b = 0; g = r = 255; }  // border
+            row[x * 4 + 0] = b;
+            row[x * 4 + 1] = g;
+            row[x * 4 + 2] = r;
+            row[x * 4 + 3] = 255;
+        }
+    }
+    upload->Unmap(0, nullptr);
+    if (FAILED(alloc_->Reset()) || FAILED(list_->Reset(alloc_.Get(), nullptr))) return false;
+    D3D12_TEXTURE_COPY_LOCATION dl{grid_[variant].Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    D3D12_TEXTURE_COPY_LOCATION sl{upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    sl.PlacedFootprint = fp;
+    list_->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+    if (FAILED(list_->Close())) return false;
+    ID3D12CommandList* l[] = {list_.Get()};
+    queue_->ExecuteCommandLists(1, l);
+    if (FAILED(queue_->Signal(xr_fence_.Get(), xr_value_ + 1))) return false;
+    xr_value_++;
+    return WaitXrFence(xr_value_);  // the upload buffer may go once the copy has run
+}
+
+// the test of the world layer: the grid in both eyes through the projection layer. Mode 3 is what the runtime asked for
+// (each eye's own pose and field of view); mode 4 is what the game's world picture says (the first eye's orientation for both,
+// a symmetric 100 degree wide field of view)
+bool Impl::GridFrame(const XrFrameState& fs, int mode) {
+    static const bool alternate = [] {
+        const char* t = std::getenv("CS_XR_TEST");
+        return t && std::atoi(t) == 34;
+    }();
+    if (alternate) {  // 10 seconds each: 3 red cross, 4 green, 5 blue, 6 cyan
+        static const auto start = std::chrono::steady_clock::now();
+        int slot = int(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() / 10);
+        { static const int order[] = {4, 7, 4, 7}; mode = order[slot % 4]; }
+        static int last = -1;
+        if (mode != last) {
+            last = mode;
+            static const char* const what[] = {"the runtime's own pose and fov per eye, red cross",
+                                               "orientation of eye 0, symmetric fov, green cross",
+                                               "as green, and both eyes at the midpoint, blue cross",
+                                               "orientation of eye 0, the left eye's fov for both eyes, cyan cross",
+                                               "the runtime's own pose and fov, and a picture made for each eye's own fov, magenta cross"};
+            LOGR("xr: grid test, mode %d (%s)", mode, what[mode - 3]);
+        }
+    }
+    XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    XrCompositionLayerProjectionView pv[2];
+    const XrCompositionLayerBaseHeader* layers[1];
+    uint32_t count = 0;
+    XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+    li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    li.displayTime = fs.predictedDisplayTime;
+    li.space = local_;
+    XrViewState vs{XR_TYPE_VIEW_STATE};
+    XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    uint32_t n = 0;
+    bool ok = fs.shouldRender && grid_[0] && grid_[3] && XR_SUCCEEDED(api_.LocateViews(session_, &li, &vs, 2, &n, views)) && n == 2;
+    static bool said = false;
+    if (ok && !said) {
+        said = true;
+        XrViewConfigurationProperties vp{XR_TYPE_VIEW_CONFIGURATION_PROPERTIES};
+        if (XR_SUCCEEDED(api_.GetViewConfigurationProperties(instance_, system_, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, &vp)))
+            LOGR("xr: view configuration: fovMutable %d", int(vp.fovMutable));
+        for (int i = 0; i < 2; i++) grid_fov_[i] = views[i].fov;
+        grid_native_ok_ = MakeGridOne(4) && MakeGridOne(5);
+        for (int i = 0; i < 2; i++)
+            LOGR("xr: eye %d fov left %.1f right %.1f up %.1f down %.1f degrees", i, views[i].fov.angleLeft * 57.29578f,
+                 views[i].fov.angleRight * 57.29578f, views[i].fov.angleUp * 57.29578f, views[i].fov.angleDown * 57.29578f);
+    }
+    if (ok && mode == 7 && !grid_native_ok_) ok = false;
+    if (ok) {
+        ok = WaitXrFence(xr_value_) && SUCCEEDED(alloc_->Reset()) && SUCCEEDED(list_->Reset(alloc_.Get(), nullptr));
+        uint32_t idx[2] = {};
+        for (int i = 0; i < 2 && ok; i++) {
+            ok = XR_SUCCEEDED(api_.AcquireSwapchainImage(eyes_[i].chain, nullptr, &idx[i])) && WaitImage(eyes_[i].chain);
+            if (!ok) break;
+            ID3D12Resource* img = eyes_[i].images[idx[i]].texture;
+            D3D12_RESOURCE_BARRIER b{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+            b.Transition.pResource = img;
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            list_->ResourceBarrier(1, &b);
+            D3D12_TEXTURE_COPY_LOCATION dl{img, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            D3D12_TEXTURE_COPY_LOCATION sl{grid_[mode == 7 ? 4 + i : std::clamp(mode - 3, 0, 3)].Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            list_->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            list_->ResourceBarrier(1, &b);
+        }
+        ok = ok && SUCCEEDED(list_->Close());
+        if (ok) {
+            ID3D12CommandList* l[] = {list_.Get()};
+            queue_->ExecuteCommandLists(1, l);
+            ok = SUCCEEDED(queue_->Signal(xr_fence_.Get(), xr_value_ + 1));
+            if (ok) xr_value_++;
+        }
+        for (int i = 0; i < 2 && ok; i++) ok = XR_SUCCEEDED(api_.ReleaseSwapchainImage(eyes_[i].chain, nullptr));
+        if (!ok) failed_ = true;
+    }
+    if (ok) {
+        const float tx = std::tan(50.0f * 3.14159265f / 180), ty = tx * 9.0f / 16.0f;
+        for (int i = 0; i < 2; i++) {
+            pv[i] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+            pv[i].pose = views[i].pose;
+            pv[i].fov = views[i].fov;
+            if (mode >= 4 && mode <= 6) pv[i].pose.orientation = views[0].pose.orientation;
+            if (mode == 5) {
+                pv[i].pose.position = {(views[0].pose.position.x + views[1].pose.position.x) / 2,
+                                       (views[0].pose.position.y + views[1].pose.position.y) / 2,
+                                       (views[0].pose.position.z + views[1].pose.position.z) / 2};
+            }
+            if (mode == 6) pv[i].fov = views[0].fov;
+            if (mode == 4 || mode == 5) {
+                pv[i].fov.angleLeft = -std::atan(tx);
+                pv[i].fov.angleRight = std::atan(tx);
+                pv[i].fov.angleUp = std::atan(ty);
+                pv[i].fov.angleDown = -std::atan(ty);
+            }
+            pv[i].subImage.swapchain = eyes_[i].chain;
+            pv[i].subImage.imageRect = {{0, 0}, {int32_t(EyeWidth()), int32_t(EyeHeight())}};
+        }
+        proj.space = local_;
+        proj.viewCount = 2;
+        proj.views = pv;
+        layers[count++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&proj);
+    }
+    XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
+    ei.displayTime = fs.predictedDisplayTime;
+    ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    ei.layerCount = count;
+    ei.layers = layers;
+    if (XR_FAILED(api_.EndFrame(session_, &ei))) return false;
+    frames_++;
+    return true;
+}
+
 // one headset frame: the newest pair (again, when the game has made no new one) into the swapchains, as two quads
 bool Impl::Frame() {
     XrFrameState fs{XR_TYPE_FRAME_STATE};
     XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
     if (XR_FAILED(api_.WaitFrame(session_, &wi, &fs))) return false;
+    next_time_ = fs.predictedDisplayTime + fs.predictedDisplayPeriod;
     XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
     if (XR_FAILED(api_.BeginFrame(session_, &bi))) return false;
 
+    if (int tm = stereo::g_xr_shift.load(); tm >= 3 && tm <= 7) return GridFrame(fs, tm);
     if (recenter_.exchange(false)) placed_ = false;
     if (!placed_) PlaceScreen(fs.predictedDisplayTime);
 
@@ -487,6 +866,7 @@ bool Impl::Frame() {
     int set = -1;
     ID3D12Fence* gf = nullptr;
     uint64_t gv = 0, selected_seq = 0;
+    WorldSample cand;
     {
         std::lock_guard lock(mu_);
         for (int i = 0; i < kSets; i++) {
@@ -499,13 +879,14 @@ bool Impl::Frame() {
             gf = sets_[set].game_fence;
             gv = sets_[set].game_value;
             selected_seq = sets_[set].seq;
+            cand = sets_[set].layer;
         }
     }
     // the allocator is reused: never reset it while the last copy may still run
     uint64_t xr_done = xr_fence_->GetCompletedValue();
     if (xr_done == ~0ull) failed_ = true;  // device removed
     bool xr_idle = xr_done != ~0ull && xr_done >= xr_value_;
-    if (set >= 0 && (!xr_idle || !fs.shouldRender || !placed_ || failed_)) {
+    if (set >= 0 && (!xr_idle || !fs.shouldRender || (!placed_ && !cand.world) || failed_)) {
         std::lock_guard lock(mu_);
         reading_ = -1;
         set = -1;
@@ -547,22 +928,42 @@ bool Impl::Frame() {
         for (int i = 0; i < 2 && ok; i++) released = XR_SUCCEEDED(api_.ReleaseSwapchainImage(eyes_[i].chain, nullptr)) && released;
         if (ok && released) {
             displayed_seq_ = selected_seq;
+            shown_ = cand;  // the layer describes the picture that is now in the swapchain
             have_picture_ = true;
             submitted_++;
         } else {
             failed_ = true;
         }
     }
-    if (have_picture_ && fs.shouldRender && placed_) {
+    XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    XrCompositionLayerProjectionView pv[2];
+    if (have_picture_ && fs.shouldRender && shown_.world) {
+        // a world picture: drawn for the head's pose, which the headset corrects to the pose at display time. Each eye's
+        // picture is shifted by the renderer's off-axis shear: the point at infinity lands at x' = x + move in clip units
+        const float m = shown_.move;
+        for (int i = 0; i < 2; i++) {
+            (void)m;
+            pv[i] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+            pv[i].pose.orientation = {shown_.q[i][0], shown_.q[i][1], shown_.q[i][2], shown_.q[i][3]};
+            pv[i].pose.position = {shown_.p[i][0], shown_.p[i][1], shown_.p[i][2]};
+            pv[i].fov = shown_.fov[i];
+            pv[i].subImage.swapchain = eyes_[i].chain;
+            pv[i].subImage.imageRect = {{0, 0}, {int32_t(EyeWidth()), int32_t(EyeHeight())}};
+        }
+        proj.space = local_;
+        proj.viewCount = 2;
+        proj.views = pv;
+        layers[layer_count++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&proj);
+    } else if (have_picture_ && fs.shouldRender && placed_) {
         float w = float(std::max(app::Get().xr_screen_width, 50u)) / 100.0f;
-        float h = w * float(kEyeHeight) / float(kEyeWidth);
+        float h = w * float(EyeHeight()) / float(EyeWidth());
         for (int i = 0; i < 2; i++) {
             XrCompositionLayerQuad& q = quads[i];
             q = {XR_TYPE_COMPOSITION_LAYER_QUAD};
             q.space = local_;
             q.eyeVisibility = i ? XR_EYE_VISIBILITY_RIGHT : XR_EYE_VISIBILITY_LEFT;
             q.subImage.swapchain = eyes_[i].chain;
-            q.subImage.imageRect = {{0, 0}, {int32_t(kEyeWidth), int32_t(kEyeHeight)}};
+            q.subImage.imageRect = {{0, 0}, {int32_t(EyeWidth()), int32_t(EyeHeight())}};
             q.pose = pose_;
             q.size = {w, h};
             layers[layer_count++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&q);
@@ -663,6 +1064,16 @@ std::unique_ptr<Output> Create(ID3D12Device* device, std::string& error) {
     }
     g_active = out.get();
     return out;
+}
+
+bool SampleHead(float r[3][3], float* tan_x, float* tan_y) {
+    std::lock_guard lock(g_mu);
+    return g_active && g_active->Alive() && g_active->SampleHead(r, tan_x, tan_y);
+}
+
+void NoteFramePresented(uint64_t n) {
+    std::lock_guard lock(g_mu);
+    if (g_active) g_active->FramePresented(n);
 }
 
 void StopForExit() {
