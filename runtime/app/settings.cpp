@@ -100,6 +100,7 @@ void Load() {
     s.ai_movies = t["ai_movies"].value_or(s.ai_movies);
     s.custom_textures = t["custom_textures"].value_or(s.custom_textures);
     s.ai_textures = t["ai_textures"].value_or(s.ai_textures);
+    s.sharp_text = t["sharp_text"].value_or(s.sharp_text);
     s.dump_textures = t["dump_textures"].value_or(s.dump_textures);
     s.texture_dump_format = std::min(t["texture_dump_format"].value_or(s.texture_dump_format), 1u);
     s.join_ip = t["join_ip"].value_or(s.join_ip);
@@ -168,6 +169,7 @@ toml::table Table() {
                   {"ai_movies", s.ai_movies},
                   {"custom_textures", s.custom_textures},
                   {"ai_textures", s.ai_textures},
+                  {"sharp_text", s.sharp_text},
                   {"dump_textures", s.dump_textures},
                   {"texture_dump_format", int64_t(s.texture_dump_format)},
                   {"join_ip", s.join_ip},
@@ -303,7 +305,15 @@ std::string TakeNote() {
 }
 
 float RenderScale(uint32_t guest_height) {
-    float h = ViewOutput().height * (Get().render_percent / 100.0f);
+    uint32_t percent = Get().render_percent;
+    // VR draws two large pictures: supersampling them leaves the headset's runtime no GPU time (it halves the rate)
+    if (Get().stereo_mode == stereo::kOpenXR && percent > 100) {
+        static bool said = false;
+        if (!said) LOGR("xr: render size limited to 100%% in VR (render_percent is %u)", percent);
+        said = true;
+        percent = 100;
+    }
+    float h = ViewOutput().height * (percent / 100.0f);
     return guest_height ? std::max(h / guest_height, 0.1f) : 1.0f;
 }
 

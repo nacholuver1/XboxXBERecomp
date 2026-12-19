@@ -18,6 +18,7 @@
 #include <imgui.h>
 #include <backends/imgui_impl_win32.h>
 
+#include "gpu/xr.h"
 #include "app/app.h"
 #include "core/input.h"
 #include "core/log.h"
@@ -225,6 +226,10 @@ void Pace() {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
     uint32_t cap = Get().fps_cap;
+    // with a headset the game draws no faster than it shows: what is over only takes the GPU from the headset's runtime.
+    // "The monitor's refresh" means the headset's then
+    const uint32_t hz = xr::DisplayHz();
+    if (hz && (!cap || cap == kFpsCapRefresh || cap > hz)) cap = hz;
     if (cap == kFpsCapRefresh) cap = RefreshRate();
     auto now = clock::now();
     if (!cap) {

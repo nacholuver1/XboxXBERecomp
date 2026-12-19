@@ -38,6 +38,7 @@
 #include "gpu/leiasr.h"
 #include "gpu/xr.h"
 #include "gpu/movies.h"
+#include "gpu/textimage.h"
 #include "gpu/shaders.h"
 #include "gpu/stereo.h"
 #include "gpu/texture.h"
@@ -533,6 +534,7 @@ struct Tex {
     const Tex* swap = nullptr;  // the texture pack's image drawn in its place
     uint64_t pack_key = 0;      // its pack image is still loading
     uint32_t pack_gen = 0;      // texturedumper::Generation the key was taken at, 0 after new bytes
+    uint64_t text = 0;          // the hash its sharp text picture is kept under, 0 none
 };
 
 struct PsoKey {
@@ -957,6 +959,13 @@ private:
     std::unordered_map<uint64_t, Tex> pack_textures_;  // texture pack images by key, kept for the run
     Tex movie_tex_;              // the upscaled movie frame drawn in place of the playing movie's (gpu/movies.h)
     uint32_t movie_frame_ = 0;   // its Bink frame number, 0 none
+    struct TextImage {
+        Tex tex;
+        uint64_t frame = 0;  // last drawn or asked for
+    };
+    static constexpr size_t kTextImagesKept = 96;  // 2 MB each for a 512x64 line
+    std::unordered_map<uint64_t, TextImage> text_images_;  // gpu::text_image's pictures, by the surface bytes' hash
+    uint64_t TextImageFor(const TextureDesc& d, const uint8_t* p);
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> blit_psos_;
     Extension* ext_ = nullptr;
     // one frame capture: every draw in a text file, each target as the frame leaves it, the textures it read
@@ -2239,6 +2248,7 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
             tx.sig = sig;
             UploadTexture(tx, d, fi, p, colours, same);
             tx.pack_gen = 0;
+            tx.text = text_image.load() && d.format == 0x1D && d.linear && !d.cube ? TextImageFor(d, p) : 0;
         }
     }
     // a large linear 32 bit image magnified on screen is a video frame or a still: the shader upscales it
@@ -2249,7 +2259,19 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
     if (tx.pack_key) LatchPackImage(tx);
     const Tex* movie = MovieFrame(d);
     if (movie) info.flags &= ~kTexUpscale;  // already upscaled and deinterlaced: no comb blend
-    const Tex& drawn = movie ? *movie : tx.swap ? *tx.swap : tx;
+    const Tex* text = nullptr;
+    if (tx.text && d.format == 0x1D) {
+        auto it = text_images_.find(tx.text);
+        if (it == text_images_.end()) {  // dropped while this texture sat unused: make it again
+            tx.text = TextImageFor(d, static_cast<const uint8_t*>(kernel::HostPtr(d.data)));
+            it = text_images_.find(tx.text);
+        }
+        if (it != text_images_.end()) {
+            it->second.frame = presents_;
+            text = &it->second.tex;
+        }
+    }
+    const Tex& drawn = text ? *text : movie ? *movie : tx.swap ? *tx.swap : tx;
     FillTextureView(drawn, d, stages.sv[stage]);
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
     // a bump env stage reading these texels may decode du dv per texel before it blends them (sbumpt): only the game's own
@@ -2265,6 +2287,44 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
         info.flags |= kTexBumpBase;
     if (ext_) ext_->Sampled(d, nullptr, tx.flags, info);
     return drawn.res.Get();
+}
+
+// the title's sharper picture for these bytes: made once, then found by their hash, since a title may repaint the same
+// lines every frame. 0: these bytes are not a surface it knows
+uint64_t D3D12Backend::TextImageFor(const TextureDesc& d, const uint8_t* p) {
+    const uint64_t layout = uint64_t(d.width) << 40 ^ uint64_t(d.height) << 20 ^ d.pitch;
+    const uint64_t hash = (Hash(p, size_t(d.pitch) * d.height) ^ layout * 0x9E3779B97F4A7C15ull) | 1;
+    auto found = text_images_.find(hash);
+    if (found == text_images_.end()) {
+        static std::vector<uint8_t> px;
+        uint32_t w = 0, h = 0;
+        TextImageFn fn = text_image;
+        const bool made = fn(d.data, p, d.width, d.height, d.pitch, px, w, h);
+        // lines no longer drawn go, so the cache stays small
+        if (text_images_.size() >= kTextImagesKept)
+            for (auto it = text_images_.begin(); it != text_images_.end();) {
+                if (it->second.frame + 2 < presents_) {
+                    if (it->second.tex.res) CurrentFrame().garbage.push_back(it->second.tex.res);
+                    it = text_images_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        if (!made) return 0;  // not remembered: the record may be complete the next time
+        TextImage t;
+        t.tex.fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC td = Texture2DDesc(t.tex.fmt, w, h);
+        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                 IID_PPV_ARGS(&t.tex.res))))
+            return 0;
+        UploadTextureLevel(t.tex, 0, 0, px, w * 4);
+        D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_COPY_DEST;
+        Transition(t.tex.res.Get(), st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        found = text_images_.emplace(hash, std::move(t)).first;
+    }
+    found->second.frame = presents_;
+    return hash;
 }
 
 // the playing movie's frame as its upscaled file has it, when that is decoded; null: draw the game's own
@@ -4287,7 +4347,7 @@ void D3D12Backend::Present(const Surface& front) {
     Submit(false);
     present_fence_[presents_ % (kFrames + 1)].store(fence_value_);
     DeliverReports();
-    bool vsync = app::Get().vsync;
+    bool vsync = app::Get().vsync && !xr_;  // a headset paces itself: no wait for the monitor behind the window
     auto perf_swap = PerfClock::now();
     swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
     g_perf.swap += PerfMs(perf_swap);

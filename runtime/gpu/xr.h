@@ -17,6 +17,8 @@ namespace xr {
 // each eye's view, whatever the window's size: 16:9, as tall as the setting xr_eye_height says (read once, when first asked)
 uint32_t EyeHeight();
 uint32_t EyeWidth();
+// The headset's refresh rate while a session runs, 0 without one: the game is paced to it
+uint32_t DisplayHz();
 
 class Output {
 public:

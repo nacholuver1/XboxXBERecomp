@@ -35,6 +35,13 @@ using Microsoft::WRL::ComPtr;
 
 namespace xr {
 
+namespace {
+// the rate the runtime predicts, less its halved ones: while it runs an app at half rate it may predict the doubled period
+std::atomic<uint32_t> g_display_hz{0};
+}  // namespace
+
+uint32_t DisplayHz() { return g_display_hz; }
+
 uint32_t EyeHeight() {
     static const uint32_t h = std::clamp(app::Get().xr_eye_height, 720u, 2160u) / 2 * 2;
     return h;
@@ -968,6 +975,13 @@ bool Impl::Frame() {
     XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
     if (XR_FAILED(api_.WaitFrame(session_, &wi, &fs))) return false;
     next_time_ = fs.predictedDisplayTime + fs.predictedDisplayPeriod;
+    if (fs.predictedDisplayPeriod > 0) {  // XrDuration: nanoseconds
+        uint32_t hz = uint32_t((1000000000 + fs.predictedDisplayPeriod / 2) / fs.predictedDisplayPeriod);
+        if (hz >= 60 && hz <= 144 && hz != g_display_hz && hz * 100 > g_display_hz * 55) {
+            g_display_hz = hz;
+            LOGR("xr: headset at %u Hz, the game is paced to it", hz);
+        }
+    }
     XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
     if (XR_FAILED(api_.BeginFrame(session_, &bi))) return false;
 
@@ -1165,6 +1179,7 @@ void Impl::Loop() {
         }
     }
     running_ = false;
+    g_display_hz = 0;
     LOGR("xr: headset loop ended (%s)", failed_ ? "failed" : "stopped");
     loop_done_ = true;
 }
