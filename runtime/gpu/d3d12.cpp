@@ -88,6 +88,13 @@ struct Perf {
     double wait = 0;
     double swap = 0;
     double sync = 0;
+    double gpu_scene = 0;  // on the graphics card: the frame up to Present, then Present's own passes
+    double gpu_post = 0;
+    uint64_t gpu_frames = 0;
+    uint64_t barriers[2] = {};  // by eye
+    uint64_t depth_barriers = 0;
+    uint64_t rebinds = 0;
+    uint64_t joins = 0;  // FlushRightEye
     // counts and bytes
     uint64_t draws = 0;
     uint64_t verts = 0;
@@ -679,6 +686,7 @@ public:
 private:
     struct Frame {
         ComPtr<ID3D12CommandAllocator> alloc;
+        ComPtr<ID3D12CommandAllocator> alloc_right;  // the right eye's list (RightEyeList)
         ComPtr<ID3D12Resource> upload;
         uint8_t* map = nullptr;
         uint64_t used = 0;
@@ -720,6 +728,28 @@ private:
     // stereoscopic 3D: the eyes a call that writes this colour surface runs for. Without one it draws depth as a light
     // sees it, a shadow map, which is the same for both eyes
     int Eyes(const Surface& rt) const { return stereo::g_on && rt.header ? 2 : 1; }
+    // The right eye's draws, recorded with the left's, run from a list of their own after the left's run of draws: drawn
+    // in turn, the eyes' targets changed twice a draw, which costs the graphics card more than the draws at 4K. The
+    // lists are joined (FlushRightEye) before anything the right eye's draws read changes: a target or texture made
+    // writable (Transition), a clear, a copy, a submit or Present.
+    bool BatchEyes() const { return right_cl_ && !ext_; }
+    void SwapToRightEye();
+    void FlushRightEye();
+    ComPtr<ID3D12GraphicsCommandList> right_cl_;
+    Target* right_rt_ = nullptr;  // the binds of the list not being recorded, swapped with bound_rt_ ...
+    Target* right_ds_ = nullptr;
+    DrawBinds right_binds_;
+    bool right_open_ = false;     // right_cl_ reset this frame and recording
+    bool right_pending_ = false;  // right_cl_ has draws the left list's next commands must not overtake
+    bool recording_right_ = false;
+    // perf diagnostic: timestamps at a frame's start, at Present and after Present's passes, per frame slot
+    void GpuMark(int mark);
+    void ReadGpuMarks();
+    ComPtr<ID3D12QueryHeap> gpu_marks_;
+    ComPtr<ID3D12Resource> gpu_marks_rb_;
+    const uint64_t* gpu_marks_map_ = nullptr;
+    double gpu_tick_ms_ = 0;
+    bool gpu_marks_set_[kFrames] = {};
     void DrawEye(const State& s, uint32_t prim, uint32_t count, const Assembled& a);
     void MakeRightEye(const State& s);
     void CopyEye(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points,
@@ -1246,6 +1276,7 @@ bool D3D12Backend::CreateRootSignature() {
 void D3D12Backend::CreateFrames() {
     for (auto& f : frames_) {
         dev_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&f.alloc));
+        dev_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&f.alloc_right));
         D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD};
         D3D12_RESOURCE_DESC bd = BufferDesc(kUploadSize);
         dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
@@ -1255,6 +1286,11 @@ void D3D12Backend::CreateFrames() {
     dev_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
     event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames_[0].alloc.Get(), nullptr, IID_PPV_ARGS(&cl_));
+    if (FAILED(dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames_[0].alloc_right.Get(), nullptr,
+                                       IID_PPV_ARGS(&right_cl_))))
+        right_cl_ = nullptr;
+    else
+        right_cl_->Close();
 }
 
 // gamma ramp as a 256 x 1 lookup
@@ -1284,6 +1320,7 @@ void D3D12Backend::Begin() {
 }
 
 void D3D12Backend::Submit(bool wait) {
+    FlushRightEye();
     last_vsc_gpu_ = 0;
     last_dc_gpu_ = 0;
     cl_->Close();
@@ -1295,6 +1332,7 @@ void D3D12Backend::Submit(bool wait) {
     if (wait) {
         WaitFence(fence_value_);
         f.alloc->Reset();
+        f.alloc_right->Reset();
         f.garbage.clear();
         f.used = 0;
         f.srv = 0;
@@ -1367,6 +1405,12 @@ uint32_t D3D12Backend::AllocSrvSlots(uint32_t n) {
 
 void D3D12Backend::Transition(ID3D12Resource* r, D3D12_RESOURCE_STATES& cur, D3D12_RESOURCE_STATES want) {
     if (cur == want) return;
+    constexpr D3D12_RESOURCE_STATES kWrites = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
+                                              D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
+                                              D3D12_RESOURCE_STATE_RESOLVE_DEST;
+    if (right_pending_ && !recording_right_ && (want & kWrites)) FlushRightEye();
+    g_perf.barriers[eye_ ? 1 : 0]++;
+    if ((cur | want) & (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ)) g_perf.depth_barriers++;
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.pResource = r;
@@ -1560,6 +1604,7 @@ bool D3D12Backend::BindTargets(const State& s) {
         D3D12_CPU_DESCRIPTOR_HANDLE rh = rt ? Cpu(rtv_heap_.Get(), rt->view, rtv_inc_) : D3D12_CPU_DESCRIPTOR_HANDLE{};
         D3D12_CPU_DESCRIPTOR_HANDLE dh = ds ? Cpu(dsv_heap_.Get(), ds->view, dsv_inc_) : D3D12_CPU_DESCRIPTOR_HANDLE{};
         cl_->OMSetRenderTargets(rt ? 1 : 0, rt ? &rh : nullptr, FALSE, ds ? &dh : nullptr);
+        g_perf.rebinds++;
         bound_rt_ = rt;
         bound_ds_ = ds;
     }
@@ -3355,8 +3400,52 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     // past the ring every upload is a buffer of its own: seconds lost on a frame that draws a whole level once
     if (CurrentFrame().used > kUploadSize - kUploadReserve) Submit(true);
     if (Eyes(s.rt) > 1) MakeRightEye(s);
-    for (eye_ = 0; eye_ < Eyes(s.rt); eye_++) DrawEye(s, prim, count, a);
+    for (eye_ = 0; eye_ < Eyes(s.rt); eye_++) {
+        bool batch = eye_ && BatchEyes();
+        if (batch) SwapToRightEye();
+        DrawEye(s, prim, count, a);
+        if (batch) {
+            SwapToRightEye();
+            right_pending_ = true;
+        }
+    }
     eye_ = 0;
+}
+
+// records into the right eye's list, or back into the left's
+void D3D12Backend::SwapToRightEye() {
+    if (!recording_right_ && !right_open_) {
+        right_cl_->Reset(CurrentFrame().alloc_right.Get(), nullptr);
+        ID3D12DescriptorHeap* heaps[] = {srv_heap_.Get(), smp_heap_.Get()};
+        right_cl_->SetDescriptorHeaps(2, heaps);
+        right_cl_->SetGraphicsRootSignature(root_.Get());
+        right_rt_ = right_ds_ = nullptr;
+        right_binds_ = {};
+        right_open_ = true;
+    }
+    std::swap(cl_, right_cl_);
+    std::swap(bound_rt_, right_rt_);
+    std::swap(bound_ds_, right_ds_);
+    std::swap(binds_, right_binds_);
+    recording_right_ = !recording_right_;
+}
+
+// runs the left list so far, then the right eye's draws, and goes on in a new left list
+void D3D12Backend::FlushRightEye() {
+    if (!right_pending_) return;
+    if (recording_right_) {  // a submit from inside the right eye's draw: never expected
+        LOG_FIRST(4, "stereo: eye lists joined while recording the right eye");
+        return;
+    }
+    right_pending_ = false;
+    right_open_ = false;
+    cl_->Close();
+    right_cl_->Close();
+    ID3D12CommandList* lists[] = {cl_.Get(), right_cl_.Get()};
+    queue_->ExecuteCommandLists(2, lists);
+    cl_->Reset(CurrentFrame().alloc.Get(), nullptr);
+    Begin();
+    g_perf.joins++;
 }
 
 // a draw's right-eye targets, made before the left eye draws: one made after would start as the left eye's picture
@@ -3500,6 +3589,7 @@ void D3D12Backend::DrawEye(const State& s, uint32_t prim, uint32_t count, const 
     // stage textures, then the pixel shader made for them
     DrawTextures stages;
     if (!BindStageTexturesAndTargets(s, stages)) return;
+    if (!bound_rt_ && !bound_ds_ && !BindTargets(s)) return;  // a texture refill joined the eyes' lists
     PixelKey pk = MakePixelKey(s, stages.info);
     pk.quad = sh.quad;
     sh.pkey = Hash(&pk, sizeof(pk));
@@ -3627,6 +3717,7 @@ void D3D12Backend::ClearChannels(Target& t, const float col[4], uint8_t mask, co
 void D3D12Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                          uint32_t stencil) {
     PerfScope perf_clear{g_perf.clear};
+    FlushRightEye();
     if (cap_) {
         CapStep(s.rt);
         fprintf(cap_, "%04u clear rt %08X ds %08X flags %X color %08X z %.3f\n", cap_i_++, s.rt.data, s.zs.data, flags,
@@ -3797,6 +3888,7 @@ void D3D12Backend::CopyByRegion(const Target& src_t, ID3D12Resource* src_res, D3
 void D3D12Backend::Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects,
                         uint32_t dst_points, float src_kx, float src_ky) {
     PerfScope perf_copy{g_perf.copy};
+    FlushRightEye();
     for (eye_ = 0; eye_ < Eyes(dst); eye_++) CopyEye(src, dst, count, src_rects, dst_points, src_kx, src_ky);
     eye_ = 0;
 }
@@ -4210,11 +4302,56 @@ void D3D12Backend::ResetFrame() {
         g_perf.wait += PerfMs(perf_wait);
     }
     f.alloc->Reset();
+    f.alloc_right->Reset();
     f.garbage.clear();
     f.used = 0;
     f.srv = 0;
     cl_->Reset(f.alloc.Get(), nullptr);
     Begin();
+    if (diag::Perf()) {
+        ReadGpuMarks();
+        GpuMark(0);
+    }
+}
+
+constexpr int kGpuMarks = 3;
+
+void D3D12Backend::GpuMark(int mark) {
+    if (!gpu_marks_) {
+        D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, kFrames * kGpuMarks, 0};
+        D3D12_HEAP_PROPERTIES rp{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC bd = BufferDesc(kFrames * kGpuMarks * sizeof(uint64_t));
+        uint64_t hz = 0;
+        void* p = nullptr;
+        if (FAILED(queue_->GetTimestampFrequency(&hz)) || !hz ||
+            FAILED(dev_->CreateQueryHeap(&qd, IID_PPV_ARGS(&gpu_marks_))) ||
+            FAILED(dev_->CreateCommittedResource(&rp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                 nullptr, IID_PPV_ARGS(&gpu_marks_rb_))) ||
+            FAILED(gpu_marks_rb_->Map(0, nullptr, &p))) {
+            gpu_marks_ = nullptr;
+            return;
+        }
+        gpu_marks_map_ = static_cast<const uint64_t*>(p);
+        gpu_tick_ms_ = 1000.0 / double(hz);
+    }
+    uint32_t slot = uint32_t(frame_ % kFrames), q = slot * kGpuMarks + mark;
+    cl_->EndQuery(gpu_marks_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, q);
+    if (mark == kGpuMarks - 1) {
+        cl_->ResolveQueryData(gpu_marks_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * kGpuMarks, kGpuMarks,
+                              gpu_marks_rb_.Get(), slot * kGpuMarks * sizeof(uint64_t));
+        gpu_marks_set_[slot] = true;
+    }
+}
+
+// this slot's last frame has finished (ResetFrame waited for it)
+void D3D12Backend::ReadGpuMarks() {
+    uint32_t slot = uint32_t(frame_ % kFrames);
+    if (!gpu_marks_map_ || !std::exchange(gpu_marks_set_[slot], false)) return;
+    const uint64_t* t = gpu_marks_map_ + slot * kGpuMarks;
+    if (t[1] < t[0] || t[2] < t[1]) return;
+    g_perf.gpu_scene += double(t[1] - t[0]) * gpu_tick_ms_;
+    g_perf.gpu_post += double(t[2] - t[1]) * gpu_tick_ms_;
+    g_perf.gpu_frames++;
 }
 
 void D3D12Backend::CountFps() {
@@ -4242,6 +4379,11 @@ void LogPerf() {
              n * 1000.0 / el, el / n, host / n, p.draw / n, p.assemble / n, p.bind / n, p.sig / n, p.texup / n,
              p.compile / n, p.clear / n, p.copy / n, p.sync / n, p.present / n, p.swap / n, p.wait / n,
              (el - host) / n);
+        if (p.gpu_frames)
+            LOGI("perf: graphics card per frame: scene %.2f ms, present passes %.2f ms | barriers %.0f left %.0f right "
+                 "(%.0f depth), %.0f target binds, %.0f eye list joins",
+                 p.gpu_scene / p.gpu_frames, p.gpu_post / p.gpu_frames, p.barriers[0] / n, p.barriers[1] / n,
+                 p.depth_barriers / n, p.rebinds / n, p.joins / n);
         LOGI("perf: title thread per frame: recording %.2f ms, waiting %.2f ms (%.1f waits: read-back %.2f "
              "resource %.2f fence %.2f flush %.2f copy %.2f, next frame %.2f) | read-backs waited for: %.1f lock, "
              "%.1f NOOVERWRITE",
@@ -4324,12 +4466,14 @@ void D3D12Backend::SaveScreenshot() {
 
 void D3D12Backend::Present(const Surface& front) {
     PerfScope perf_present{g_perf.present};
+    FlushRightEye();
     if (shot_) SaveScreenshot();
     if (cap_) {
         FinishCapture(front);
     } else if (g_capture.exchange(false) && CaptureOn()) {
         StartCapture();
     }
+    if (diag::Perf() && gpu_marks_) GpuMark(1);
     ResizeSwap();
     Target* eyes[2] = {};
     for (eye_ = 0; eye_ < (stereo::g_on ? 2 : 1); eye_++) {
@@ -4344,6 +4488,7 @@ void D3D12Backend::Present(const Surface& front) {
 
     uint32_t bi = swap_->GetCurrentBackBufferIndex();
     DrawFrame(eyes, bi);
+    if (diag::Perf() && gpu_marks_) GpuMark(2);
     Submit(false);
     present_fence_[presents_ % (kFrames + 1)].store(fence_value_);
     DeliverReports();
