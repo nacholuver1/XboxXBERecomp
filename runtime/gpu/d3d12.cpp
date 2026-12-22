@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -686,7 +687,7 @@ public:
 private:
     struct Frame {
         ComPtr<ID3D12CommandAllocator> alloc;
-        ComPtr<ID3D12CommandAllocator> alloc_right;  // the right eye's list (RightEyeList)
+        ComPtr<ID3D12CommandAllocator> alloc_right;  // the right eye's list (right_cl_)
         ComPtr<ID3D12Resource> upload;
         uint8_t* map = nullptr;
         uint64_t used = 0;
@@ -730,9 +731,14 @@ private:
     int Eyes(const Surface& rt) const { return stereo::g_on && rt.header ? 2 : 1; }
     // The right eye's draws, recorded with the left's, run from a list of their own after the left's run of draws: drawn
     // in turn, the eyes' targets changed twice a draw, which costs the graphics card more than the draws at 4K. The
-    // lists are joined (FlushRightEye) before anything the right eye's draws read changes: a target or texture made
-    // writable (Transition), a clear, a copy, a submit or Present.
-    bool BatchEyes() const { return right_cl_ && !ext_; }
+    // lists are joined (FlushRightEye) before anything the right eye's draws use changes: a barrier on the left list
+    // (Transition), a clear, a copy, a depth copy, a submit or Present. The right list touches the right eye's targets
+    // and what the left eye's draw has just bound (shared_), nothing else.
+    // XBE_EYE_RUNS=0 draws the eyes in turn, to compare; 1 draws them in runs in a headset too, where it is untested
+    bool BatchEyes() const {
+        static const char* const runs = std::getenv("XBE_EYE_RUNS");
+        return right_cl_ && !ext_ && (runs ? *runs != '0' : stereo_mode_ != stereo::kOpenXR);
+    }
     void SwapToRightEye();
     void FlushRightEye();
     ComPtr<ID3D12GraphicsCommandList> right_cl_;
@@ -742,6 +748,16 @@ private:
     bool right_open_ = false;     // right_cl_ reset this frame and recording
     bool right_pending_ = false;  // right_cl_ has draws the left list's next commands must not overtake
     bool recording_right_ = false;
+    // the title's textures as the left eye's draw bound them, for the right eye's: one made or refilled between the two
+    // (a texture pack's image just loaded, a movie's frame) would be uploaded on the right list, after left draws that
+    // already read it
+    struct SharedTexture {
+        bool bound = false;
+        TexInfo info;
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv;
+        ID3D12Resource* res;
+    };
+    SharedTexture shared_[4];
     // perf diagnostic: timestamps at a frame's start, at Present and after Present's passes, per frame slot
     void GpuMark(int mark);
     void ReadGpuMarks();
@@ -1286,11 +1302,13 @@ void D3D12Backend::CreateFrames() {
     dev_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
     event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames_[0].alloc.Get(), nullptr, IID_PPV_ARGS(&cl_));
-    if (FAILED(dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames_[0].alloc_right.Get(), nullptr,
-                                       IID_PPV_ARGS(&right_cl_))))
-        right_cl_ = nullptr;
-    else
+    // without its own list and allocators the right eye is drawn in turn with the left (BatchEyes)
+    bool right = std::all_of(std::begin(frames_), std::end(frames_), [](const Frame& f) { return f.alloc_right; });
+    if (right && SUCCEEDED(dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames_[0].alloc_right.Get(),
+                                                   nullptr, IID_PPV_ARGS(&right_cl_))))
         right_cl_->Close();
+    else
+        right_cl_ = nullptr;
 }
 
 // gamma ramp as a 256 x 1 lookup
@@ -1320,6 +1338,7 @@ void D3D12Backend::Begin() {
 }
 
 void D3D12Backend::Submit(bool wait) {
+    assert(!recording_right_ && "a submit from inside the right eye's draw: the lists are swapped");
     FlushRightEye();
     last_vsc_gpu_ = 0;
     last_dc_gpu_ = 0;
@@ -1332,7 +1351,7 @@ void D3D12Backend::Submit(bool wait) {
     if (wait) {
         WaitFence(fence_value_);
         f.alloc->Reset();
-        f.alloc_right->Reset();
+        if (right_cl_) f.alloc_right->Reset();
         f.garbage.clear();
         f.used = 0;
         f.srv = 0;
@@ -1405,10 +1424,8 @@ uint32_t D3D12Backend::AllocSrvSlots(uint32_t n) {
 
 void D3D12Backend::Transition(ID3D12Resource* r, D3D12_RESOURCE_STATES& cur, D3D12_RESOURCE_STATES want) {
     if (cur == want) return;
-    constexpr D3D12_RESOURCE_STATES kWrites = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
-                                              D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
-                                              D3D12_RESOURCE_STATE_RESOLVE_DEST;
-    if (right_pending_ && !recording_right_ && (want & kWrites)) FlushRightEye();
+    // the right eye's waiting draws expect the state they were recorded in, whether the new one writes or reads
+    if (!recording_right_) FlushRightEye();
     g_perf.barriers[eye_ ? 1 : 0]++;
     if ((cur | want) & (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ)) g_perf.depth_barriers++;
     D3D12_RESOURCE_BARRIER b{};
@@ -1424,6 +1441,7 @@ void D3D12Backend::Transition(ID3D12Resource* r, D3D12_RESOURCE_STATES& cur, D3D
 // a resized target gives back its view and its resources
 void D3D12Backend::ReleaseTarget(std::unordered_map<uint64_t, Target>::iterator it) {
     if (bound_rt_ == &it->second || bound_ds_ == &it->second) bound_rt_ = bound_ds_ = nullptr;
+    if (right_rt_ == &it->second || right_ds_ == &it->second) right_rt_ = right_ds_ = nullptr;
     (it->second.depth ? free_dsv_ : free_rtv_).push_back(it->second.view);
     CurrentFrame().garbage.push_back(it->second.res);
     if (it->second.fb) CurrentFrame().garbage.push_back(it->second.fb);
@@ -1641,6 +1659,7 @@ ID3D12PipelineState* D3D12Backend::EnsureDepthCopyPipeline() {
 
 // src's depth drawn into dst's depth buffer
 void D3D12Backend::DrawDepthCopy(Target& src, Target& dst, ID3D12PipelineState* pso) {
+    FlushRightEye();  // they may still have to draw the source, which can be in its state already
     if (cap_ && !eye_) fprintf(cap_, "%04u depth copy %08X to %08X\n", cap_i_++, src.data, dst.data);
     Transition(src.res.Get(), src.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     Transition(dst.res.Get(), dst.state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
@@ -2485,7 +2504,15 @@ ID3D12Resource* D3D12Backend::BindTexture(const State& s, int stage, DrawTexture
     if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed) {
         return BindTargetTexture(s, stage, d, tit->second, box, stages);
     }
-    return BindGuestTexture(s, stage, d, fi, stages);
+    SharedTexture& shared = shared_[stage];
+    if (recording_right_ && shared.bound) {
+        info = shared.info;
+        sv = shared.sv;
+        return shared.res;
+    }
+    ID3D12Resource* res = BindGuestTexture(s, stage, d, fi, stages);
+    if (!eye_) shared = {true, info, sv, res};
+    return res;
 }
 
 // D3DTEXF: 1 point, 2 linear, 3 anisotropic
@@ -3400,6 +3427,7 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     // past the ring every upload is a buffer of its own: seconds lost on a frame that draws a whole level once
     if (CurrentFrame().used > kUploadSize - kUploadReserve) Submit(true);
     if (Eyes(s.rt) > 1) MakeRightEye(s);
+    for (SharedTexture& t : shared_) t.bound = false;
     for (eye_ = 0; eye_ < Eyes(s.rt); eye_++) {
         bool batch = eye_ && BatchEyes();
         if (batch) SwapToRightEye();
@@ -4302,7 +4330,7 @@ void D3D12Backend::ResetFrame() {
         g_perf.wait += PerfMs(perf_wait);
     }
     f.alloc->Reset();
-    f.alloc_right->Reset();
+    if (right_cl_) f.alloc_right->Reset();
     f.garbage.clear();
     f.used = 0;
     f.srv = 0;
