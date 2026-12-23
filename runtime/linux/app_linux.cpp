@@ -11,6 +11,7 @@
 #include "app/app.h"
 #include "core/log.h"
 #include "kernel/kernel.h"
+#include "linux/audio_linux.h"
 #include "linux/window_linux.h"
 
 namespace dispatch {
@@ -101,8 +102,8 @@ void WaitForFocus() {}
 bool PrepareGameCode(const GameFiles&) { return dispatch::Load({}); }
 
 void LogSystem() {
-    LOGR("System: Linux x86-64, %u cores, %s renderer, null audio", std::thread::hardware_concurrency(),
-         linuxwin::g_use_vulkan ? "Vulkan" : "null (headless)");
+    LOGR("System: Linux x86-64, %u cores, %s renderer, %s audio", std::thread::hardware_concurrency(),
+         linuxwin::g_use_vulkan ? "Vulkan" : "null (headless)", linuxaudio::Name());
 }
 
 }  // namespace app

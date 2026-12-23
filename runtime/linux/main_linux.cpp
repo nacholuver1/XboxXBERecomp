@@ -1,4 +1,4 @@
-// Linux: the entry point. <exe> <game path> [--seconds N] [--renderer null|vulkan]: finds the game (a disc image or a
+// Linux: the entry point. <exe> <game path> [--seconds N] [--renderer null|vulkan] [--audio null|sdl]: finds the game (a disc image or a
 // folder), boots the guest and keeps the main thread for the window's events (Vulkan) or just the clock (null).
 // A SIGINT, SIGTERM or a closed window ends the run through the same clean exit as --seconds.
 #include <unistd.h>
@@ -16,6 +16,7 @@
 #include "core/log.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
+#include "linux/audio_linux.h"
 #include "linux/crash_linux.h"
 #include "linux/paths_linux.h"
 #include "linux/window_linux.h"
@@ -29,16 +30,25 @@ void OnSignal(int) { g_signal.store(true); }
 int main(int argc, char** argv) {
     int seconds = 0;
     const char* renderer = std::getenv("XBE_RENDERER");
+    const char* audio_out = nullptr;
     for (int i = 1; i < argc; i++) {
         if (!std::strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--renderer") && i + 1 < argc) renderer = argv[++i];
+        else if (!std::strcmp(argv[i], "--audio") && i + 1 < argc) audio_out = argv[++i];
         else if (argv[i][0] != '-') app::Get().game_path = argv[i];
     }
     if (renderer && std::strcmp(renderer, "null") && std::strcmp(renderer, "vulkan")) {
         std::fprintf(stderr, "--renderer takes null or vulkan, not '%s'\n", renderer);
         return 2;
     }
+    if (audio_out && std::strcmp(audio_out, "null") && std::strcmp(audio_out, "sdl")) {
+        std::fprintf(stderr, "--audio takes null or sdl, not '%s'\n", audio_out);
+        return 2;
+    }
     linuxwin::g_use_vulkan = renderer && !std::strcmp(renderer, "vulkan");
+    // the sound follows the renderer unless --audio says: a window plays sound, a headless run drops it
+    const bool sdl_audio = audio_out ? !std::strcmp(audio_out, "sdl") : linuxwin::g_use_vulkan.load();
+    linuxaudio::g_output = sdl_audio ? linuxaudio::Output::Sdl : linuxaudio::Output::Null;
     std::signal(SIGPIPE, SIG_IGN);
     std::signal(SIGINT, OnSignal);
     std::signal(SIGTERM, OnSignal);
