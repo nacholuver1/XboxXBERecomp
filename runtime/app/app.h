@@ -31,6 +31,7 @@ struct Settings {
     uint32_t stereo_convergence = 14;  // the distance that lies on the screen, in the title's units
     bool stereo_auto_convergence = true;  // brought closer while something nearer would stand out of the screen
     uint32_t stereo_hud_depth = 0;    // the HUD's depth: 0 on the screen, 100 at the horizon
+    int32_t stereo_crosshair_depth = -1;  // the crosshair's, the same way; -1 by the output (CrosshairDepth)
     bool stereo_swap_eyes = false;
     uint32_t xr_screen_width = 320;   // OpenXR output: the floating screen's width, centimetres
     uint32_t xr_distance = 250;       // and its distance from the player, centimetres
@@ -46,6 +47,12 @@ struct Settings {
     // the depth setting of the output in use: stereo::kOpenXR (6) has its own
     uint32_t& Separation() { return stereo_mode == 6 ? xr_separation : stereo_separation; }
     uint32_t Separation() const { return stereo_mode == 6 ? xr_separation : stereo_separation; }
+    // the crosshair's depth, 0 to 100, on the output in use. Left to the output: on the screen with stereo::kLeiaSR (5),
+    // whose eyes' pictures leak into each other, elsewhere at the horizon, where it is aimed. A headset's stays there
+    uint32_t CrosshairDepth() const {
+        if (stereo_mode == 6) return 100;
+        return stereo_crosshair_depth >= 0 ? uint32_t(stereo_crosshair_depth) : stereo_mode == 5 ? 0 : 100;
+    }
     bool original_aspect = false;    // 4:3 with bars at the sides on any output, the console told of a 4:3 TV
     bool fit_hud = true;             // wider than 4:3: 2D (HUD, menus) keeps its shape and 4:3 layout, centered
     bool upscale_videos = true;      // video frames and stills: bicubic and deinterlaced instead of bilinear

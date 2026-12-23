@@ -20,7 +20,7 @@
 #include "gpu/stereo.h"
 #include "gpu/xr.h"
 
-static_assert(stereo::kOpenXR == 6, "Settings::Separation() in app.h names the OpenXR mode by its number");
+static_assert(stereo::kLeiaSR == 5 && stereo::kOpenXR == 6, "Settings in app.h names these modes by their numbers");
 
 namespace app {
 
@@ -83,6 +83,7 @@ void Load() {
     s.stereo_convergence = std::clamp(t["stereo_convergence"].value_or(s.stereo_convergence), 1u, 1000u);
     s.stereo_auto_convergence = t["stereo_auto_convergence"].value_or(s.stereo_auto_convergence);
     s.stereo_hud_depth = std::min(t["stereo_hud_depth"].value_or(s.stereo_hud_depth), 100u);
+    s.stereo_crosshair_depth = std::clamp(t["stereo_crosshair_depth"].value_or(s.stereo_crosshair_depth), -1, 100);
     s.stereo_swap_eyes = t["stereo_swap_eyes"].value_or(s.stereo_swap_eyes);
     s.xr_screen_width = std::clamp(t["xr_screen_width"].value_or(s.xr_screen_width), 100u, 1000u);
     s.xr_head_look = t["xr_head_look"].value_or(s.xr_head_look);
@@ -152,6 +153,7 @@ toml::table Table() {
                   {"stereo_convergence", int64_t(s.stereo_convergence)},
                   {"stereo_auto_convergence", s.stereo_auto_convergence},
                   {"stereo_hud_depth", int64_t(s.stereo_hud_depth)},
+                  {"stereo_crosshair_depth", int64_t(s.stereo_crosshair_depth)},
                   {"stereo_swap_eyes", s.stereo_swap_eyes},
                   {"xr_screen_width", int64_t(s.xr_screen_width)},
                   {"xr_distance", int64_t(s.xr_distance)},
