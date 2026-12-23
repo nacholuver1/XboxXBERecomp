@@ -75,6 +75,7 @@ int main(int argc, char** argv) {
     if (!app::FindGame(game)) return 1;
     if (!app::PrepareGameCode(game)) return 1;
     input::Init();
+    if (sdl_audio) linuxaudio::InitSdl();  // on this (the main) thread, before the guest asks for a sound device
     if (app::kGame.window) app::kGame.window(nullptr);
     std::string hdd = app::Instance() > 1 ? "hdd" + std::to_string(app::Instance()) : "hdd";
     if (!kernel::Boot(std::move(game.xbe), IMAGE_XBE, game.dir.string(), (data / hdd).string())) {

@@ -12,6 +12,9 @@ inline bool g_chosen = false;  // --audio was given
 
 // the two sinks: StartNull never fails; StartSdl returns false (reason logged) when no device opened
 void StartNull(std::function<void(float*, unsigned)> render);
+// SDL wants its audio subsystem started on the main thread: main calls this before the guest boots (false: not available;
+// StartSdl then fails too and the sink falls back to null)
+bool InitSdl();
 bool StartSdl(std::function<void(float*, unsigned)> render);
 const char* Name();
 

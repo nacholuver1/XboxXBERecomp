@@ -44,12 +44,23 @@ namespace linuxaudio {
 
 const char* Name() { return g_output == Output::Sdl ? "SDL3" : "null"; }
 
-bool StartSdl(std::function<void(float*, unsigned)> render) {
-    using namespace audio;
+namespace {
+std::atomic<bool> g_inited{false};
+}
+
+bool InitSdl() {
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
         LOGE("audio: SDL_InitSubSystem(audio) failed: %s", SDL_GetError());
         return false;
     }
+    g_inited = true;
+    return true;
+}
+
+bool StartSdl(std::function<void(float*, unsigned)> render) {
+    using namespace audio;
+    // the subsystem was started on the main thread; here, on a guest thread, the stream is only opened
+    if (!g_inited) return false;
     SDL_AudioSpec spec{SDL_AUDIO_F32, 2, int(kRate)};
     SDL_AudioStream* stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
     if (!stream) {
