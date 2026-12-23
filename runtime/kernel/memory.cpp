@@ -119,7 +119,11 @@ static int ClassifyRange(uint64_t first, uint64_t end) {
 #endif
 
 bool Commit(uint32_t va, uint32_t size) {
+#ifdef _WIN32
     if (!size || InPhysical(va)) return true;
+#else
+    if (!size) return true;
+#endif
     uint32_t first = va & ~(kPage - 1);
     uint64_t end = (uint64_t(va) + size + kPage - 1) & ~uint64_t(kPage - 1);
     std::lock_guard<std::recursive_mutex> lock(g_lock);

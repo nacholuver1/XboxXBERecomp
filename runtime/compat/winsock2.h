@@ -32,16 +32,26 @@ inline int ws_errno(int e) {
         case 0: return 0;
         case EAGAIN: return WSAEWOULDBLOCK;  // EWOULDBLOCK is the same number
         case EINPROGRESS: return WSAEINPROGRESS;
+        case EALREADY: return 10037;  // WSAEALREADY
         case EINTR: return WSAEINTR;
-        case EBADF: case ENOTSOCK: return WSAENOTSOCK;
+        case ENOTSOCK: return WSAENOTSOCK;
+        case EBADF: return WSAEBADF;
+        case EFAULT: return 10014;  // WSAEFAULT
         case EACCES: return WSAEACCES;
         case ECONNRESET: return WSAECONNRESET; case ECONNABORTED: return WSAECONNABORTED; case EPIPE: return WSAECONNRESET;
         case ENOTCONN: return WSAENOTCONN; case EISCONN: return WSAEISCONN;
         case ECONNREFUSED: return WSAECONNREFUSED; case ETIMEDOUT: return WSAETIMEDOUT;
         case EADDRINUSE: return WSAEADDRINUSE; case EADDRNOTAVAIL: return WSAEADDRNOTAVAIL;
         case ENETUNREACH: return WSAENETUNREACH; case EHOSTUNREACH: return WSAEHOSTUNREACH; case ENETDOWN: return WSAENETDOWN;
-        case EINVAL: return WSAEINVAL; case EMSGSIZE: return WSAEMSGSIZE; case EAFNOSUPPORT: return WSAEAFNOSUPPORT;
-        default: return 10000 + e;
+        case ENOBUFS: return 10055;  // WSAENOBUFS
+        case EMSGSIZE: return WSAEMSGSIZE;
+        case EPROTOTYPE: return 10041;  // WSAEPROTOTYPE
+        case ENOPROTOOPT: return 10042;  // WSAENOPROTOOPT
+        case EPROTONOSUPPORT: return 10043;  // WSAEPROTONOSUPPORT
+        case EAFNOSUPPORT: return WSAEAFNOSUPPORT;
+        case EMFILE: return 10024;  // WSAEMFILE
+        case EINVAL: return WSAEINVAL;
+        default: return WSAEINVAL;
     }
 }
 inline int WSAGetLastError() {
