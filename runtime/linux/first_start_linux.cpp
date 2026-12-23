@@ -656,7 +656,7 @@ std::string DxcHead() { return std::string("dxc 1.8.2505.1 ") + std::to_string(k
 // size of an installed library when it is a plain file (not a link) of at least one byte; 0 otherwise
 uint64_t PlainFileSize(const fs::path& p) {
     struct stat st;
-    if (lstat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    if (lstat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) return 0;  // not a link, not a hard link
     return uint64_t(st.st_size);
 }
 
@@ -704,7 +704,15 @@ bool DxcEntriesSafe(const std::string& names_text, const std::string& verbose, s
         why = "the archive listing is inconsistent";
         return false;
     }
+    std::vector<std::string> plain_names;  // each name once: a repeated name could be a second entry (a hard link) that tar extracts last
     for (auto& n : names) {
+        std::string plain = n.rfind("./", 0) == 0 ? n.substr(2) : n;
+        while (!plain.empty() && plain.back() == '/') plain.pop_back();
+        if (std::find(plain_names.begin(), plain_names.end(), plain) != plain_names.end()) {
+            why = "the archive lists " + n + " twice";
+            return false;
+        }
+        plain_names.push_back(plain);
         if (n.empty() || n[0] == '/' || n[0] == '~' || n.find('\\') != std::string::npos) {
             why = "the archive has an unsafe path (" + n + ")";
             return false;
