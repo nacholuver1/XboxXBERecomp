@@ -5,7 +5,7 @@
 # CMAKE_CXX_COMPILER as usual (clang 16 or newer).
 #
 # The sysroot must hold: libc6-dev, linux-libc-dev, libcrypt-dev, libgcc-11-dev, libstdc++-11-dev, gcc-11-base and the
-# -dev headers of the libraries SDL3 uses (see D:\CS-vk\work\linux-m4b-debs.md for the list used so far). Clang finds the
+# -dev headers of the libraries SDL3 uses (X11, Wayland, KMS/DRM, ALSA, PulseAudio, GL/EGL, dbus and udev). Clang finds the
 # gcc 11 folder inside the sysroot by itself.
 set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR x86_64)
