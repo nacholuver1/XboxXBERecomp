@@ -16,6 +16,7 @@
 #include "core/log.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
+#include "linux/paths_linux.h"
 #include "linux/window_linux.h"
 
 namespace {
@@ -42,7 +43,12 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, OnSignal);
     std::string log = app::kGame.log;
     if (app::Instance() > 1) log += "-" + std::to_string(app::Instance());
-    logx::Init((app::ExeDir() / "logs").string(), log, false);
+    // settings, logs and saves: the XDG folders, or beside the exe (portable.txt) or RECOMPLAUNCHER_DATA (linux/paths_linux.h)
+    const std::filesystem::path data = linuxpaths::DataDir();
+    const std::string log_dir = (data / "logs").string();
+    logx::Init(log_dir, log, false);
+    LOGR("folders: data %s, settings %s%s", data.string().c_str(), linuxpaths::ConfigDir().string().c_str(),
+         linuxpaths::Overridden() ? " (portable or launcher folder)" : "");
     app::Load();
     if (app::kGame.init) app::kGame.init();
     app::LogSystem();
@@ -59,7 +65,7 @@ int main(int argc, char** argv) {
     input::Init();
     if (app::kGame.window) app::kGame.window(nullptr);
     std::string hdd = app::Instance() > 1 ? "hdd" + std::to_string(app::Instance()) : "hdd";
-    if (!kernel::Boot(std::move(game.xbe), IMAGE_XBE, game.dir.string(), (app::ExeDir() / hdd).string())) {
+    if (!kernel::Boot(std::move(game.xbe), IMAGE_XBE, game.dir.string(), (data / hdd).string())) {
         LOGE("The game failed to start");
         logx::Flush();
         return 1;

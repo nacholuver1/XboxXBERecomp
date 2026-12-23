@@ -55,6 +55,18 @@ static std::string NoUserName(std::string text) {
         }
         if (end > name) text.replace(name, end - name, "<user>");
     }
+#ifndef _WIN32
+    // a native Linux (or macOS) path: /home/<name>/ and /Users/<name>/ where a word starts (not inside another path)
+    for (const char* base : {"/home/", "/Users/"}) {
+        const size_t blen = strlen(base);
+        for (size_t at = 0; (at = text.find(base, at)) != std::string::npos; at += blen) {
+            if (at > 0 && !strchr(" \t\"'=,(:;[", text[at - 1])) continue;
+            size_t name = at + blen, end = text.find_first_of("/ \t\"'),;]", name);
+            if (end == std::string::npos) end = text.size();
+            if (end > name) text.replace(name, end - name, "<user>");
+        }
+    }
+#endif
     return text;
 }
 
