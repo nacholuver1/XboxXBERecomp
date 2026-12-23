@@ -3510,6 +3510,21 @@ float AnchorDistance(const State& s, const Assembled& a, float largest = kLarges
     }
     return w;
 }
+
+// the distance of the marked target nearest the point (the crosshair's middle) among this frame's markers, 0 for none
+float AimDistance(const State& s, float x, float y) {
+    constexpr float kReach = 48;  // pixels of the title's frame
+    float best = kReach, w = 0;
+    for (uint32_t i = s.anchor_count - std::min<uint32_t>(s.anchor_count, stereo::kAnchors); i < s.anchor_count; i++) {
+        const stereo::Anchor& p = s.anchors[i % stereo::kAnchors];
+        float gap = std::hypot(p.x - x, p.y - y);
+        if (p.w > 0 && gap < best) {
+            best = gap;
+            w = p.w;
+        }
+    }
+    return w;
+}
 }  // namespace
 
 // Where an eye sees the draw. The title's camera moves sideways by half the eyes' distance and its frustum shears
@@ -3571,11 +3586,16 @@ void D3D12Backend::FillStereoConstants(const State& s, const Assembled& a, const
         pieces_since_ = anchor_w_ > 0 ? pieces_since_ + 1 : kMarkerPieces;
     }
     float w = anchor_w_;
-    // the crosshair, a square in the very middle over a scene, is aimed at what is far away
+    // the crosshair, a square in the very middle over a scene, goes as deep as a marked target under it, otherwise as
+    // CrosshairDepth says: the horizon, over what it aims at, or nearer the screen for a display whose eyes' pictures
+    // leak into each other, where it is the widest double image of the frame. In a headset it stays at the horizon
+    const bool headset = set.stereo_mode == stereo::kOpenXR;
     bool aim = near_.key && !menu_ && a.x_max - a.x_min <= kLargestMarker &&
                std::fabs((a.x_max - a.x_min) - (a.y_max - a.y_min)) <= 1 && std::fabs(a.x_min + a.x_max - float(size.w)) <= 2 &&
                std::fabs(a.y_min + a.y_max - float(size.h)) <= 2;
-    c.stereo[2] = native + (w > 0 ? move * (1 - convergence_ / w) : aim ? move : move * float(set.stereo_hud_depth) / 100);
+    if (aim && w <= 0 && !headset) w = AimDistance(s, float(size.w) / 2, float(size.h) / 2);
+    uint32_t depth = aim ? set.CrosshairDepth() : set.stereo_hud_depth;
+    c.stereo[2] = native + (w > 0 ? move * (1 - convergence_ / w) : move * float(depth) / 100);
     // in the headset the picture's edges are out of sight: the fixed HUD (not a marker, not the crosshair) is drawn
     // smaller about the middle of the frame, in x on top of fit_hud's narrowing
     // the aiming ring grows and shrinks past the marker size: any piece up to 200 pixels on a placement stays with the world
