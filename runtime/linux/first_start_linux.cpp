@@ -340,22 +340,43 @@ int Cores() {
     return n > 0 ? int(n) : 1;
 }
 
-uint64_t AvailableRam() {
+std::optional<uint64_t> AvailableRam() {
     std::ifstream f("/proc/meminfo");
     for (std::string k, unit; f >> k;) {
         uint64_t kb;
         f >> kb >> unit;
         if (k == "MemAvailable:") return kb << 10;
     }
-    return 0;
+    return std::nullopt;
 }
 
 // the memory the compile jobs may use: the host's available memory, capped by the limits of this process's own cgroup
 // and every ancestor of it (containers: /proc/meminfo shows the host's), minus what each already uses. nullopt when
 // nothing is known; 0 is a real answer (exhausted: one job still runs)
+// where the cgroup file system is mounted (v2: "cgroup2", v1: the one with the memory controller), from mountinfo
+fs::path CgroupMount(bool v2) {
+    std::string mi;
+    ReadFile("/proc/self/mountinfo", mi);
+    std::stringstream ss(mi);
+    for (std::string line; std::getline(ss, line);) {
+        size_t dash = line.find(" - ");
+        if (dash == std::string::npos) continue;
+        std::stringstream post(line.substr(dash + 3));
+        std::string type, src, opts;
+        post >> type >> src >> opts;
+        std::stringstream pre(line.substr(0, dash));
+        std::string f[5];
+        for (auto& x : f) pre >> x;  // id parent dev root mountpoint
+        if (f[4].empty()) continue;
+        if (v2 ? type == "cgroup2" : (type == "cgroup" && ("," + opts + ",").find(",memory,") != std::string::npos))
+            return f[4];
+    }
+    return v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
+}
+
 std::optional<uint64_t> MemoryBudget() {
     std::optional<uint64_t> best;
-    if (uint64_t ram = AvailableRam()) best = ram;
+    best = AvailableRam();
     auto num = [](const fs::path& path, uint64_t& v) {
         std::ifstream f(path);
         std::string t;
@@ -372,9 +393,9 @@ std::optional<uint64_t> MemoryBudget() {
         std::string ctrl = line.substr(c1 + 1, c2 - c1 - 1), rel = line.substr(c2 + 1);
         bool v2 = ctrl.empty(), v1 = !v2 && ("," + ctrl + ",").find(",memory,") != std::string::npos;
         if (!v2 && !v1) continue;
-        fs::path root = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
+        fs::path root = CgroupMount(v2);
         fs::path dir = root / fs::path(rel).relative_path();
-        for (int depth = 0; depth < 64; depth++) {
+        for (;;) {
             uint64_t limit, used = 0;
             if (num(dir / (v2 ? "memory.max" : "memory.limit_in_bytes"), limit)) {
                 num(dir / (v2 ? "memory.current" : "memory.usage_in_bytes"), used);
