@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +33,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -348,27 +350,42 @@ uint64_t AvailableRam() {
     return 0;
 }
 
-// the memory the compile jobs may use: the host's available memory, capped by the cgroup limit when there is one
-// (containers: /proc/meminfo shows the host's), minus what the cgroup already uses; 0 when unknown
-uint64_t MemoryBudget() {
-    uint64_t ram = AvailableRam();
-    auto num = [](const char* path, uint64_t& v) {
+// the memory the compile jobs may use: the host's available memory, capped by the limits of this process's own cgroup
+// and every ancestor of it (containers: /proc/meminfo shows the host's), minus what each already uses. nullopt when
+// nothing is known; 0 is a real answer (exhausted: one job still runs)
+std::optional<uint64_t> MemoryBudget() {
+    std::optional<uint64_t> best;
+    if (uint64_t ram = AvailableRam()) best = ram;
+    auto num = [](const fs::path& path, uint64_t& v) {
         std::ifstream f(path);
         std::string t;
-        if (!(f >> t) || t == "max" || t.empty() || t[0] < '0' || t[0] > '9') return false;
+        if (!(f >> t) || t[0] < '0' || t[0] > '9') return false;  // "max" and the like: no limit here
         v = std::strtoull(t.c_str(), nullptr, 10);
-        return true;
+        return v < (1ull << 60);
     };
-    uint64_t limit = 0, used = 0;
-    bool have = num("/sys/fs/cgroup/memory.max", limit);
-    if (have) num("/sys/fs/cgroup/memory.current", used);
-    else if ((have = num("/sys/fs/cgroup/memory/memory.limit_in_bytes", limit)))
-        num("/sys/fs/cgroup/memory/memory.usage_in_bytes", used);
-    if (have && limit < (1ull << 60)) {
-        uint64_t room = limit > used ? limit - used : 0;
-        ram = ram ? std::min(ram, room) : room;
+    std::string cg;
+    ReadFile("/proc/self/cgroup", cg);
+    std::stringstream ss(cg);
+    for (std::string line; std::getline(ss, line);) {
+        size_t c1 = line.find(':'), c2 = c1 == std::string::npos ? c1 : line.find(':', c1 + 1);
+        if (c2 == std::string::npos) continue;
+        std::string ctrl = line.substr(c1 + 1, c2 - c1 - 1), rel = line.substr(c2 + 1);
+        bool v2 = ctrl.empty(), v1 = !v2 && ("," + ctrl + ",").find(",memory,") != std::string::npos;
+        if (!v2 && !v1) continue;
+        fs::path root = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
+        fs::path dir = root / fs::path(rel).relative_path();
+        for (int depth = 0; depth < 64; depth++) {
+            uint64_t limit, used = 0;
+            if (num(dir / (v2 ? "memory.max" : "memory.limit_in_bytes"), limit)) {
+                num(dir / (v2 ? "memory.current" : "memory.usage_in_bytes"), used);
+                uint64_t room = limit > used ? limit - used : 0;
+                best = best ? std::min(*best, room) : room;
+            }
+            if (dir == root || !dir.has_parent_path() || dir.parent_path() == dir) break;
+            dir = dir.parent_path();
+        }
     }
-    return ram;
+    return best;
 }
 
 // ---- the build -----------------------------------------------------------------------------------------------------
@@ -479,14 +496,17 @@ void Build(const Recipe& r, const fs::path& bindir, const fs::path& cxx, const s
         h << "extern const char kImageSha1[] = \"" << xbe_sha1 << "\";\n";
         jobs.push_back({gen / "xbe_hash.cpp", gen / "xbe_hash.o"});
     }
-    uint64_t ram = MemoryBudget();
+    std::optional<uint64_t> ram = MemoryBudget();
     int n_jobs = std::max(1, Cores() - 1);
-    if (const char* j = std::getenv("CS_BUILD_JOBS")) {  // 1..64, still capped by memory below
-        int want = std::atoi(j);
-        if (want >= 1 && want <= 64) n_jobs = want;
-        else std::fprintf(stderr, "warning: CS_BUILD_JOBS=%s ignored (1 to 64)\n", j);
+    if (const char* j = std::getenv("CS_BUILD_JOBS")) {  // the whole string digits, 1..64; still capped by memory below
+        char* end = nullptr;
+        errno = 0;
+        long want = std::strtol(j, &end, 10);
+        if (errno == 0 && end != j && *end == '\0' && std::isdigit(static_cast<unsigned char>(*j)) && want >= 1 && want <= 64)
+            n_jobs = int(want);
+        else std::fprintf(stderr, "warning: CS_BUILD_JOBS=%s ignored (digits only, 1 to 64)\n", j);
     }
-    if (ram) n_jobs = int(std::min<uint64_t>(n_jobs, std::max<uint64_t>(1, ram / kJobBytes)));
+    if (ram) n_jobs = int(std::min<uint64_t>(n_jobs, std::max<uint64_t>(1, *ram / kJobBytes)));
     Progress(0.08, "Compiling the game code (" + std::to_string(jobs.size()) + " parts, " + std::to_string(n_jobs) + " at a time)");
 
     std::vector<std::string> base = {cxx.string()};
