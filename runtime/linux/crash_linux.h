@@ -7,5 +7,7 @@ namespace linuxcrash {
 
 // once, early, on the main thread; log_dir is where crash.txt goes and what the message names as the log folder
 void Install(const char* log_dir);
+// on each other thread that may fault (a guest thread): its own alternate signal stack, so a stack overflow there is reported
+void InstallThreadStack();
 
 }  // namespace linuxcrash

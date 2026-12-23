@@ -11,6 +11,8 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+
+#include "linux/crash_linux.h"
 #endif
 
 namespace kernel {
@@ -106,6 +108,7 @@ bool Spawn(std::function<void()> fn) {
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     pthread_t th;
     auto entry = [](void* p) -> void* {
+        linuxcrash::InstallThreadStack();  // Linux only: a stack overflow here still reaches the crash handler
         std::unique_ptr<std::function<void()>> g(static_cast<std::function<void()>*>(p));
         (*g)();
         return nullptr;

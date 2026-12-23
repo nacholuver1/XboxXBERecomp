@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 
@@ -19,6 +20,7 @@ namespace {
 
 constexpr int kFrames = 48;
 constexpr size_t kStackSize = 256 * 1024;
+std::atomic<int> g_first_fault{0};  // the first fault writes the report; any other one just ends the process
 constexpr int kSignals[] = {SIGSEGV, SIGABRT, SIGFPE, SIGBUS};
 
 int g_file = -1;         // crash.txt, opened by the handler (no empty file in a run that does not crash)
@@ -27,7 +29,8 @@ int g_pipe[2] = {-1, -1};  // backtrace_symbols_fd writes here, the handler read
 char g_where[1024];      // "log folder: <masked path>\n", made at install
 size_t g_where_len = 0;
 
-bool NameChar(char c) { return c != '/' && c != ')' && c != '(' && c != ' ' && c != '\n' && c != '\0' && c != '"' && c != '\''; }
+// a name runs to the next '/' (or the line's end): spaces, quotes and the like belong to it (O'Neil, Jo Smith)
+bool NameChar(char c) { return c != '/' && c != '\n' && c != '\0'; }
 
 // text with the name after /home/ and /Users/ replaced by <user>, to both outputs; async-signal-safe
 void Out(const char* s, size_t n) {
@@ -80,7 +83,23 @@ const char* Name(int sig) {
     return "signal";
 }
 
+// the default action ends the process as this signal would (core dump, the shell's status): unblocked, then raised
+[[noreturn]] void Die(int sig) {
+    signal(sig, SIG_DFL);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, sig);
+    sigprocmask(SIG_UNBLOCK, &set, nullptr);
+    raise(sig);
+    _exit(128 + sig);
+}
+
 void Handler(int sig, siginfo_t* info, void*) {
+    // one report only: a fault inside the handler, or on another thread meanwhile, ends the process at once
+    if (g_first_fault.exchange(1)) Die(sig);
+    // backtrace() is not async-signal-safe (the loader or unwinder may lock): the header lines are written before it,
+    // and if it hangs, SIGALRM (default action: terminate) ends the process after 5 s, crash.txt holding the header
+    alarm(5);
     if (g_crash_path[0]) g_file = open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     char line[160];
     size_t n = Append(line, 0, sizeof line, "\ncrash: ");
@@ -98,31 +117,45 @@ void Handler(int sig, siginfo_t* info, void*) {
         ssize_t got = read(g_pipe[0], buf, sizeof buf);  // the pipe is non-blocking: what fit, or nothing
         if (got > 0) OutMasked(buf, size_t(got));
     }
-    // the default action ends the process as this signal would (core dump, the shell's status): unblocked, then raised
-    signal(sig, SIG_DFL);
-    sigset_t set;
-    sigemptyset(&set);
-    sigaddset(&set, sig);
-    sigprocmask(SIG_UNBLOCK, &set, nullptr);
-    raise(sig);
-    _exit(128 + sig);
+    alarm(0);
+    Die(sig);
 }
+
+// the alternate stack of the calling thread, given back when the thread ends
+struct ThreadStack {
+    void* mem = nullptr;
+    ~ThreadStack() {
+        if (!mem) return;
+        stack_t off{};
+        off.ss_flags = SS_DISABLE;
+        sigaltstack(&off, nullptr);
+        munmap(mem, kStackSize);
+    }
+};
 
 }  // namespace
 
+void InstallThreadStack() {
+    thread_local ThreadStack t;
+    if (t.mem) return;
+    void* stack = mmap(nullptr, kStackSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stack == MAP_FAILED) return;
+    stack_t ss{};
+    ss.ss_sp = stack;
+    ss.ss_size = kStackSize;
+    if (sigaltstack(&ss, nullptr) == 0) t.mem = stack;
+    else munmap(stack, kStackSize);
+}
+
 void Install(const char* log_dir) {
     // the stack the handler runs on, and a first backtrace so libgcc is loaded before it is needed in the handler
-    void* stack = mmap(nullptr, kStackSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (stack != MAP_FAILED) {
-        stack_t ss{};
-        ss.ss_sp = stack;
-        ss.ss_size = kStackSize;
-        sigaltstack(&ss, nullptr);
-    }
+    InstallThreadStack();
     void* warm[4];
     backtrace(warm, 4);
     if (pipe2(g_pipe, O_NONBLOCK | O_CLOEXEC) != 0) g_pipe[0] = g_pipe[1] = -1;
-    snprintf(g_crash_path, sizeof g_crash_path, "%s/crash.txt", log_dir);
+    // a folder name too long for the buffer: no file output rather than a cut-off name opened with O_TRUNC
+    int written = snprintf(g_crash_path, sizeof g_crash_path, "%s/crash.txt", log_dir);
+    if (written < 0 || size_t(written) >= sizeof g_crash_path) g_crash_path[0] = 0;
     size_t n = Append(g_where, 0, sizeof g_where, "log folder: ");
     n = Append(g_where, n, sizeof g_where, log_dir);
     g_where_len = Append(g_where, n, sizeof g_where, "\n");
@@ -130,7 +163,7 @@ void Install(const char* log_dir) {
     struct sigaction sa{};
     sa.sa_sigaction = Handler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     for (int sig : kSignals) sigaction(sig, &sa, nullptr);
 }
 
