@@ -1,4 +1,5 @@
 // Linux: where the executable keeps what it writes. Portable by default. The folder, in this order:
+//   - CS_DATA_DIR (and CS_CONFIG_DIR): what the first-start driver chose, handed to the game it starts;
 //   - RECOMPLAUNCHER_DATA set and not empty: that folder holds everything (the launcher owns it);
 //   - a file named portable.txt beside the install (the older switch): everything beside the install;
 //   - <install>/data (settings, logs, saves in hdd, screenshots, shadercache, gamecode, dxc) when the install folder is
@@ -9,6 +10,7 @@
 // folder of the executable.
 #pragma once
 #include <filesystem>
+#include <string>
 
 namespace linuxpaths {
 
@@ -21,5 +23,10 @@ bool Overridden();
 std::filesystem::path ConfigDir();
 // logs and the guest hard disk (saves); the folders are made by their users
 std::filesystem::path DataDir();
+// why <install>/data was not used (empty when it was, or was not tried); for a log or stderr line
+std::string FallbackNote();
+// the first-start driver: puts the chosen folders in CS_DATA_DIR and CS_CONFIG_DIR, which the game it starts (and any
+// child) honours before every other rule, so both always use the same root. The choice is made once per process.
+void Export();
 
 }  // namespace linuxpaths

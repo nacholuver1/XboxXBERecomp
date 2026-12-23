@@ -923,6 +923,8 @@ int main(int argc, char** argv) {
     bool retail = !known.empty() && sha == known[0];
 
     // 2. the stamp
+    if (std::string n = linuxpaths::FallbackNote(); !n.empty()) std::fprintf(stderr, "note: %s\n", n.c_str());
+    linuxpaths::Export();  // the game and every child use the folders chosen here
     fs::path code = linuxpaths::DataDir() / "gamecode";
     std::error_code ec;
     fs::create_directories(code, ec);

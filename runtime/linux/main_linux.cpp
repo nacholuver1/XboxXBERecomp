@@ -59,6 +59,7 @@ int main(int argc, char** argv) {
     const std::string log_dir = (data / "logs").string();
     logx::Init(log_dir, log, false);
     linuxcrash::Install(log_dir.c_str());
+    if (std::string n = linuxpaths::FallbackNote(); !n.empty()) LOGR("note: %s", n.c_str());
     LOGR("folders: data %s, settings %s%s", data.string().c_str(), linuxpaths::ConfigDir().string().c_str(),
          linuxpaths::Overridden() ? " (portable or launcher folder)" : "");
     app::Load();
