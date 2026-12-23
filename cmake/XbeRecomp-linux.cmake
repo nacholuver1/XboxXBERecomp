@@ -157,6 +157,10 @@ function(add_xbe_first_start_linux game_exe config)
     target_compile_options(${image}_start PRIVATE -include ${XBE_SDK_DIR}/runtime/compat/linux_prelude.h)
     target_compile_definitions(${image}_start PRIVATE CS_KNOWN_XBE_SHA1="${known}" CS_GAME_EXE="${game_exe}"
         CS_VERSION="${PROJECT_VERSION}")
+    # tests only: lets the driver take the shader compiler archive from CS_DXC_URL (file://); never in a release
+    if(XBE_FIRST_START_TEST_HOOKS)
+        target_compile_definitions(${image}_start PRIVATE CS_TEST_HOOKS=1)
+    endif()
 
     # the recipe's input: absolute paths and flags (generator expressions), turned into recipe.txt by linux_recipe.cmake
     set(in ${CMAKE_CURRENT_BINARY_DIR}/${image}_recipe_in.txt)

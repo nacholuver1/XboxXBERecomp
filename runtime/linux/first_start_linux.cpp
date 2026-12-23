@@ -257,13 +257,14 @@ std::string Expand(const std::string& s, const Recipe& r, const fs::path& gen) {
 // ---- processes -----------------------------------------------------------------------------------------------------
 
 // starts argv (a full path in argv[0]) with stdout and stderr on log_fd, in cwd when not empty; -1 when it cannot
-pid_t Start(const std::vector<std::string>& argv, int log_fd, const fs::path& cwd, bool low_priority) {
+pid_t Start(const std::vector<std::string>& argv, int log_fd, const fs::path& cwd, bool low_priority,
+             const fs::path& stdin_file = {}) {
     std::vector<char*> av;
     for (auto& a : argv) av.push_back(const_cast<char*>(a.c_str()));
     av.push_back(nullptr);
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
-    int null_in = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    int null_in = open(stdin_file.empty() ? "/dev/null" : stdin_file.c_str(), O_RDONLY | O_CLOEXEC);
     posix_spawn_file_actions_adddup2(&fa, null_in, 0);
     if (log_fd >= 0) {
         posix_spawn_file_actions_adddup2(&fa, log_fd, 1);
@@ -289,10 +290,10 @@ int Wait(pid_t pid) {
 }
 
 // the output of `argv` (stdout and stderr), "" when it did not run or failed
-std::string Capture(const std::vector<std::string>& argv, const fs::path& tmp) {
+std::string Capture(const std::vector<std::string>& argv, const fs::path& tmp, const fs::path& stdin_file = {}) {
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) return {};
-    pid_t pid = Start(argv, fd, {}, false);
+    pid_t pid = Start(argv, fd, {}, false, stdin_file);
     close(fd);
     std::string out;
     if (pid > 0 && Wait(pid) == 0) ReadFile(tmp, out);
@@ -637,9 +638,11 @@ void Build(const Recipe& r, const fs::path& bindir, const fs::path& cxx, const s
 
 // ---- the shader compiler (DXC) -------------------------------------------------------------------------------------
 // The Vulkan renderer compiles shaders with Microsoft's DXC (libdxcompiler.so, opened at run time). It is not shipped:
-// the build step downloads Microsoft's own Linux release, checks size and SHA-256 before it unpacks anything, lists the
-// archive and refuses absolute or `..` paths, unpacks only the two libraries into <data>/dxc/lib and writes dxc.ok last.
-// The game is started with XBE_DXC_DIR pointing there (a XBE_DXC_DIR the player set themselves wins and skips the fetch).
+// the build step downloads Microsoft's own Linux release into a private staging folder (mkdtemp, mode 0700, so nobody
+// else can swap the file), makes the archive read only, checks size and SHA-256 and lists it, and unpacks from that
+// same file: only the two libraries, only as plain files. They go to <data>/dxc/lib and dxc.ok (their sizes) is
+// written last. The game is started with XBE_DXC_DIR pointing there (a XBE_DXC_DIR the player set themselves wins and
+// skips the fetch). A test build (CS_TEST_HOOKS) may take the archive from CS_DXC_URL (file://); a release never does.
 constexpr const char* kDxcUrl =
     "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2505.1/linux_dxc_2025_07_14.x86_64.tar.gz";
 constexpr uint64_t kDxcSize = 12648060;
@@ -648,13 +651,31 @@ const char* const kDxcLibs[] = {"lib/libdxcompiler.so", "lib/libdxil.so"};
 
 fs::path DxcRoot() { return linuxpaths::DataDir() / "dxc"; }
 
-std::string DxcOkText() { return std::string("dxc 1.8.2505.1 ") + std::to_string(kDxcSize) + " " + kDxcSha256 + "\n"; }
+std::string DxcHead() { return std::string("dxc 1.8.2505.1 ") + std::to_string(kDxcSize) + " " + kDxcSha256 + "\n"; }
 
+// size of an installed library when it is a plain file (not a link) of at least one byte; 0 otherwise
+uint64_t PlainFileSize(const fs::path& p) {
+    struct stat st;
+    if (lstat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    return uint64_t(st.st_size);
+}
+
+// dxc.ok: the pin, then "<library> <size>" per library as the verified extraction produced them
 bool DxcCurrent() {
     std::string have;
-    std::error_code ec;
-    return ReadFile(DxcRoot() / "dxc.ok", have) && have == DxcOkText() &&
-           fs::is_regular_file(DxcRoot() / "lib" / "libdxcompiler.so", ec);
+    if (!ReadFile(DxcRoot() / "dxc.ok", have)) return false;
+    std::string head = DxcHead();
+    if (have.compare(0, head.size(), head) != 0) return false;
+    std::stringstream ss(have.substr(head.size()));
+    size_t seen = 0;
+    for (const char* lib : kDxcLibs) {
+        std::string name, size_text;
+        if (!(ss >> name >> size_text) || name != lib) return false;
+        uint64_t want = std::strtoull(size_text.c_str(), nullptr, 10);
+        if (want == 0 || PlainFileSize(DxcRoot() / lib) != want) return false;
+        seen++;
+    }
+    return seen == 2;
 }
 
 bool DxcFromEnvironment() {
@@ -671,11 +692,18 @@ fs::path NeedTool(const std::string& name, const std::string& package) {
     return p;
 }
 
-// true when the list of tar entries is safe: nothing absolute, no `..` part, and both libraries present. `members`
-// gets the entries to unpack, spelled exactly as the archive lists them (Microsoft's start with "./")
-bool DxcEntriesSafe(const std::string& listing, std::vector<std::string>& members, std::string& why) {
-    std::vector<std::string> names = Split(listing, '\n');
+// true when the archive is safe to unpack. `names` is `tar -tzf`, `verbose` is `tar -tvzf` (same entries, same order):
+// no absolute or `..` path anywhere, and both libraries present as plain files (a link, hard link or device type
+// letter other than '-' is refused). `members` gets the entries to unpack, spelled as the archive lists them
+// (Microsoft's start with "./")
+bool DxcEntriesSafe(const std::string& names_text, const std::string& verbose, std::vector<std::string>& members,
+                    std::string& why) {
+    std::vector<std::string> names = Split(names_text, '\n'), types = Split(verbose, '\n');
     members.clear();
+    if (names.size() != types.size()) {
+        why = "the archive listing is inconsistent";
+        return false;
+    }
     for (auto& n : names) {
         if (n.empty() || n[0] == '/' || n[0] == '~' || n.find('\\') != std::string::npos) {
             why = "the archive has an unsafe path (" + n + ")";
@@ -689,13 +717,15 @@ bool DxcEntriesSafe(const std::string& listing, std::vector<std::string>& member
     }
     for (const char* lib : kDxcLibs) {
         bool found = false;
-        for (auto& n : names) {
-            std::string plain = n.rfind("./", 0) == 0 ? n.substr(2) : n;
-            if (plain == lib) {
-                members.push_back(n);
-                found = true;
-                break;
+        for (size_t i = 0; i < names.size() && !found; i++) {
+            std::string plain = names[i].rfind("./", 0) == 0 ? names[i].substr(2) : names[i];
+            if (plain != lib) continue;
+            if (types[i].empty() || types[i][0] != '-') {
+                why = std::string(lib) + " is not a plain file in the archive (a link or special file)";
+                return false;
             }
+            members.push_back(names[i]);
+            found = true;
         }
         if (!found) {
             why = std::string("the archive does not hold ") + lib;
@@ -705,8 +735,7 @@ bool DxcEntriesSafe(const std::string& listing, std::vector<std::string>& member
     return true;
 }
 
-// downloads, verifies and unpacks DXC; Fail()s with plain words. CS_DXC_URL replaces the address (tests only: the size
-// and SHA-256 pins stay, so a different file is refused)
+// downloads, verifies and unpacks DXC; Fail()s with plain words
 void FetchDxc() {
     std::error_code ec;
     fs::path root = DxcRoot();
@@ -715,22 +744,45 @@ void FetchDxc() {
     fs::remove(root / "dxc.ok", ec);  // no stamp until everything is in place
 
     fs::path curl = NeedTool("curl", "curl"), tar = NeedTool("tar", "tar"), sum = NeedTool("sha256sum", "coreutils");
-    const char* over = std::getenv("CS_DXC_URL");
-    std::string url = over && *over ? over : kDxcUrl;
-    fs::path part = root / "linux_dxc.tar.gz.part", log = root / "dxc.log", scratch = root / "capture.tmp";
-    fs::remove(part, ec);
+    std::string url = kDxcUrl;
+    bool test_source = false;
+#ifdef CS_TEST_HOOKS
+    if (const char* over = std::getenv("CS_DXC_URL"); over && *over) {
+        url = over;
+        test_source = true;
+    }
+#endif
+
+    // staging folders of runs that were killed (this runs under the first-start lock, so none is in use)
+    for (auto& e : fs::directory_iterator(root, ec))
+        if (e.path().filename().string().rfind("stage-", 0) == 0) fs::remove_all(e.path(), ec);
+    // a private staging folder (0700, ours alone) holds the archive from download to extraction
+    std::string tmpl = (root / "stage-XXXXXX").string();
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    if (!mkdtemp(buf.data())) Fail("cannot make a private folder in " + root.string() + ": " + std::strerror(errno));
+    fs::path stage = buf.data();
+    auto cleanup = [&] {
+        std::error_code e2;
+        fs::remove_all(stage, e2);
+    };
+    auto fail = [&](const std::string& why) {
+        cleanup();
+        Fail(why);
+    };
+    fs::path part = stage / "dxc.tar.gz", log = stage / "dxc.log", scratch = stage / "capture.tmp";
 
     Progress(0.0, "Downloading the shader compiler (DXC, 12 MB)");
-    int log_fd = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (log_fd < 0) Fail("cannot write " + log.string());
+    int log_fd = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (log_fd < 0) fail("cannot write " + log.string());
     std::vector<std::string> cv = {curl.string(), "--fail", "--location", "--silent", "--show-error", "--connect-timeout", "30",
                                    "--retry", "2", "--max-filesize", "20000000"};
-    if (over && *over) cv.insert(cv.end(), {"--proto", "=https,http,file"});
+    if (test_source) cv.insert(cv.end(), {"--proto", "=https,http,file"});
     else cv.insert(cv.end(), {"--proto", "=https", "--proto-redir", "=https"});
-    cv.insert(cv.end(), {"-o", part.string(), url});
+    cv.insert(cv.end(), {"-o", part.string(), "--url", url});
     pid_t pid = Start(cv, log_fd, {}, false);
     close(log_fd);
-    if (pid < 0) Fail("cannot start curl");
+    if (pid < 0) fail("cannot start curl");
     int status = -1;
     double shown = 0;
     for (;;) {
@@ -752,74 +804,63 @@ void FetchDxc() {
     }
     if (status != 0) {
         std::string tail = LogTail(log, 400);
-        fs::remove(part, ec);
-        Fail("could not download the shader compiler (DXC) from " + url + ": " + tail +
+        fail("could not download the shader compiler (DXC) from " + url + ": " + tail +
              "Check your internet connection, then try again.");
     }
 
-    // verify before anything is unpacked
+    // verify before anything is unpacked. From here the file is read only inside a folder nobody else can write to,
+    // and the hash, the listing and the extraction all read this one file
     Progress(0.82, "Checking the shader compiler download");
+    chmod(part.c_str(), 0400);
     uint64_t size = fs::exists(part, ec) ? uint64_t(fs::file_size(part, ec)) : 0;
-    if (size != kDxcSize) {
-        fs::remove(part, ec);
-        Fail("the downloaded shader compiler has the wrong size (" + std::to_string(size) + " bytes, expected " +
+    if (size != kDxcSize)
+        fail("the downloaded shader compiler has the wrong size (" + std::to_string(size) + " bytes, expected " +
              std::to_string(kDxcSize) + "); it was refused and nothing was unpacked. Try again later.");
-    }
-    std::string out = Capture({sum.string(), part.string()}, scratch);
-    std::string got = Lower(out.substr(0, 64));
-    if (out.size() < 64 || got != kDxcSha256) {
-        fs::remove(part, ec);
-        Fail("the downloaded shader compiler does not match its published checksum; it was refused and nothing was "
+    std::string out = Capture({sum.string()}, scratch, part);  // the file on stdin: the output is "<hash>  -"
+    if (out.size() < 64 || Lower(out.substr(0, 64)) != kDxcSha256)
+        fail("the downloaded shader compiler does not match its published checksum; it was refused and nothing was "
              "unpacked. Try again later.");
-    }
-    std::string listing = Capture({tar.string(), "-tzf", part.string()}, scratch), why;
+    std::string names = Capture({tar.string(), "-tzf", part.string()}, scratch);
+    std::string verbose = Capture({tar.string(), "-tvzf", part.string()}, scratch), why;
     std::vector<std::string> members;
-    if (listing.empty() || !DxcEntriesSafe(listing, members, why)) {
-        fs::remove(part, ec);
-        Fail((listing.empty() ? std::string("the shader compiler archive cannot be read") : why) +
+    if (names.empty() || verbose.empty() || !DxcEntriesSafe(names, verbose, members, why))
+        fail((names.empty() || verbose.empty() ? std::string("the shader compiler archive cannot be read") : why) +
              "; it was refused and nothing was unpacked.");
-    }
 
-    // unpack only the two libraries, into a staging folder of ours, then move them into place
+    // unpack only the two libraries, into a folder of the staging area, then move them into place
     Progress(0.9, "Unpacking the shader compiler");
-    fs::path stage = root / ("unpack-" + std::to_string(getpid()));
-    fs::remove_all(stage, ec);
-    fs::create_directories(stage, ec);
-    std::vector<std::string> xv = {tar.string(), "-xzf", part.string(), "--no-same-owner", "-C", stage.string()};
+    fs::path unpack = stage / "unpack";
+    fs::create_directories(unpack, ec);
+    std::vector<std::string> xv = {tar.string(), "-xzf", part.string(), "--no-same-owner", "-C", unpack.string()};
     for (auto& m : members) xv.push_back(m);
-    int xlog = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int xlog = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     pid = Start(xv, xlog, {}, false);
     if (xlog >= 0) close(xlog);
     bool ok = pid > 0 && Wait(pid) == 0;
-    for (const char* lib : kDxcLibs) {
-        fs::file_status ls = fs::symlink_status(stage / lib, ec);
-        if (!fs::is_regular_file(ls)) ok = false;  // a link or a missing file: refuse
+    uint64_t sizes[2] = {0, 0};
+    for (int i = 0; i < 2; i++) {
+        sizes[i] = PlainFileSize(unpack / kDxcLibs[i]);  // a link or a missing file gives 0: refused
+        if (sizes[i] == 0) ok = false;
     }
-    if (!ok) {
-        std::string tail = LogTail(log, 400);
-        fs::remove_all(stage, ec);
-        fs::remove(part, ec);
-        Fail("could not unpack the shader compiler: " + tail + "Try again.");
-    }
+    if (!ok) fail("could not unpack the shader compiler: " + LogTail(log, 400) + "Try again.");
     fs::create_directories(root / "lib", ec);
     for (const char* lib : kDxcLibs) {
-        fs::rename(stage / lib, root / lib, ec);
-        if (ec) {
-            fs::remove_all(stage, ec);
-            Fail(std::string("cannot place ") + lib + " in " + root.string());
-        }
+        fs::path dest = root / lib;
+        fs::remove(dest, ec);  // a link or old file there is replaced, never followed
+        fs::rename(unpack / lib, dest, ec);
+        if (ec) fail(std::string("cannot place ") + lib + " in " + root.string());
     }
-    fs::remove_all(stage, ec);
-    fs::remove(part, ec);
-    fs::remove(log, ec);
+    cleanup();
     {
         std::ofstream o(root / "dxc.ok.tmp", std::ios::binary);
-        o << DxcOkText();
+        o << DxcHead();
+        for (int i = 0; i < 2; i++) o << kDxcLibs[i] << " " << sizes[i] << "\n";
         o.close();
         if (!o) Fail("cannot write the shader compiler stamp in " + root.string());
     }
     fs::rename(root / "dxc.ok.tmp", root / "dxc.ok", ec);
     if (ec) Fail("cannot write the shader compiler stamp: " + ec.message());
+    if (!DxcCurrent()) Fail("the installed shader compiler did not pass its own check");
     Progress(1.0, "The shader compiler is ready");
 }
 
@@ -920,7 +961,7 @@ int main(int argc, char** argv) {
 
     // 3. the game
     setenv("CS_APP_DIR", bindir.c_str(), 1);
-    setenv("XBE_DXC_DIR", (DxcRoot() / "lib").c_str(), 0);  // a folder the player named themselves is kept
+    if (!DxcFromEnvironment()) setenv("XBE_DXC_DIR", (DxcRoot() / "lib").c_str(), 1);  // a folder the player named is kept; empty is not one
     std::vector<std::string> args = {exe.string(), game};
     args.insert(args.end(), pass.begin(), pass.end());
     // the game program's own default is a headless run (renderer null); a player wants the window
