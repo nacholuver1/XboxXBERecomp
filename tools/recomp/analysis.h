@@ -40,7 +40,6 @@ struct Config {
     std::map<std::string, uint32_t> names;
     std::map<std::string, uint32_t> layout;     // XDK data layout, emitted as XDK_<name>
     std::map<std::string, std::vector<std::string>> abi;  // where a symbol takes each argument, emitted as IMAGE_ABI
-    std::set<uint32_t> no_gap_fill;             // section starts to skip in gap fill
     std::vector<std::pair<uint32_t, uint32_t>> data_ranges;  // data inside code sections
     bool gap_fill = true;
     bool pointer_seeds = true;
@@ -79,6 +78,8 @@ public:
         return s && va >= s->va + s->rsize;
     }
     bool Decode(uint32_t va, ZydisDecodedInstruction& insn, ZydisDecodedOperand* ops) const;
+    // the int3 after int 0x2D, which the kernel's debug service steps over
+    bool AfterDebugService(uint32_t va) const;
     const Insn* InsnAt(uint32_t va) const {
         auto it = insns_.find(va);
         return it == insns_.end() ? nullptr : &it->second;

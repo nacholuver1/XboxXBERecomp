@@ -82,6 +82,9 @@ namespace gpu {
     X(vkDestroyPipelineLayout)       \
     X(vkCreateGraphicsPipelines)     \
     X(vkDestroyPipeline)             \
+    X(vkCreatePipelineCache)         \
+    X(vkDestroyPipelineCache)        \
+    X(vkGetPipelineCacheData)        \
     X(vkCreateDescriptorPool)        \
     X(vkDestroyDescriptorPool)       \
     X(vkCmdPipelineBarrier2)         \
@@ -104,6 +107,7 @@ namespace gpu {
     X(vkCmdCopyImage)                \
     X(vkCmdCopyBufferToImage)        \
     X(vkCmdCopyImageToBuffer)        \
+    X(vkCmdResolveImage)             \
     X(vkCreateQueryPool)             \
     X(vkDestroyQueryPool)            \
     X(vkGetQueryPoolResults)         \

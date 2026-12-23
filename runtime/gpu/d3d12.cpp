@@ -71,10 +71,15 @@ constexpr int kVsConstantBias = 96;
 enum { kPostFrame, kPostFxaa, kPostEye, kPostPair = kPostEye + 2, kPosts };
 constexpr uint32_t kNearView = kRtvCount + kFrames + kPosts;  // NearProbe::target's view
 constexpr uint32_t kRtvHeapSize = kNearView + 1;
+constexpr uint32_t kOutRtv = kRtvHeapSize;  // past all of ours: HDR OUTPUT's frame and panel targets
 
 // D3D12's own copy of the shared kBlitHlsl (pass_hlsl.h): adds FXAA (opts2) for the eye / weaver post passes
 const char* kBlitHlsl12 = R"(
+#ifdef COLOUR
+cbuffer B : register(b1) { float4 uvrect; float4 opts; float4 opts2; float4 mix[3]; };
+#else
 cbuffer B : register(b1) { float4 uvrect; float4 opts; float4 opts2; };
+#endif
 Texture2D img : register(t0);
 Texture2D lut : register(t1);
 SamplerState ls : register(s0);
@@ -118,9 +123,19 @@ float4 psmain(O i) : SV_Target {
     c /= n * n;
     c.rgb *= opts.w;
     if (opts.x > 0) c.rgb = float3(lut.Sample(ps, float2(c.r, 0.5)).r, lut.Sample(ps, float2(c.g, 0.5)).g, lut.Sample(ps, float2(c.b, 0.5)).b);
+#ifdef COLOUR
+    // a colour matrix on linear colour, FrameColour's rows (as the shared kBlitHlsl does)
+    float3x3 m = float3x3(mix[0].xyz, mix[1].xyz, mix[2].xyz);
+    c.rgb = pow(saturate(mul(m, pow(saturate(c.rgb), 2.2))), 1 / 2.2);
+#endif
     return float4(c.rgb, opts.y > 0 ? c.a : 1);
 }
 )";
+// kBlitHlsl12 with BlitOptions::colour's matrix
+const char* BlitColourHlsl12() {
+    static const std::string kSource = std::string("#define COLOUR\n") + kBlitHlsl12;
+    return kSource.c_str();
+}
 
 // AMD FidelityFX Super Resolution 1 (MIT, ffx_fsr1.h), the FP32 path written for a pixel shader: easu upscales the
 // frame to the output's size along its local edges (12 taps, deringed by the 4 nearest), rcas sharpens it, with the
@@ -366,6 +381,7 @@ struct Tex {
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
     uint32_t levels = 1;
     uint64_t sig = 0;
+    uint64_t whole = 0;  // hash of every byte uploaded, the capture's stale check
     uint64_t frame = 0;
     uint64_t epoch = 0;  // the lock epoch at the last change check
     uint64_t diag_hash = 0;  // XBE_LOG: the whole bytes at the frame's last bind, to report a refill without a lock
@@ -568,6 +584,22 @@ private:
     ID3D12Resource* BindTexture(const State& s, int stage, DrawTextures& stages);
     ID3D12Resource* BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, bool box,
                                       DrawTextures& stages);
+    ID3D12Resource* BindDepthBits(const TextureDesc& d, Target& z, int stage, DrawTextures& stages);
+    // a texture drawn level by level: its level targets in one host texture, by level 0's address
+    struct TargetMips {
+        ComPtr<ID3D12Resource> res;
+        D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+        std::vector<uint32_t> views;  // an RTV per level
+        uint64_t written = 0;         // the newest level write it holds
+    };
+    std::unordered_map<uint32_t, TargetMips> target_mips_;
+    ID3D12Resource* BindTargetMips(const TextureDesc& d, Target& t, D3D12_SHADER_RESOURCE_VIEW_DESC& sv);
+    bool CreateTargetMips(TargetMips& m, const Target& t, uint32_t levels);
+    void ReleaseTargetMips(TargetMips& m);
+    bool StaleTexture(const State& s, int stage, const TextureDesc& d);
     ID3D12Resource* BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
                                      DrawTextures& stages);
     bool CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key);
@@ -607,7 +639,7 @@ private:
     // shaders by source hash: Compile returns the bytecode and sets hash
     ID3DBlob* Compile(const std::string& src, const char* entry, const char* profile, uint64_t& hash);
     // Blit's pipeline
-    ID3D12PipelineState* EnsureBlitPipeline(DXGI_FORMAT rtv, bool over = false);
+    ID3D12PipelineState* EnsureBlitPipeline(DXGI_FORMAT rtv, bool over = false, bool colour = false);
     D3D12_GRAPHICS_PIPELINE_STATE_DESC FullScreenPipelineDesc(ID3DBlob* vs, ID3DBlob* ps, DXGI_FORMAT rtv) const;
     // Init, in order, each callee right after its caller
     bool CreateDevice();
@@ -622,8 +654,11 @@ private:
     // Present, in call order, each callee right after its caller; DrawFrame runs the two after it
     void FinishCapture(const Surface& front);
     void ResizeSwap();
+    bool ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space);
     void UploadGammaRamp();
     void DrawFrame(Target* const eyes[2], uint32_t bi);
+    bool EnsureOutTargets();
+    void DrawHdr10Frame(Target* t, D3D12_CPU_DESCRIPTOR_HANDLE bb, bool shot);
     void BlitFrame(Target& t, D3D12_CPU_DESCRIPTOR_HANDLE bb);
     // BlitFrame's FSR 1 steps: post_[i] at w x h, kept between frames, its view at kRtvCount + kFrames + i
     ID3D12Resource* PostTarget(int i, uint32_t w, uint32_t h);
@@ -747,9 +782,12 @@ private:
     std::unordered_map<uint64_t, uint32_t> samplers_;
     uint32_t smp_used_ = 0;
     std::unordered_map<uint64_t, Target> targets_;
+    std::unordered_map<uint32_t, Target> depth_bits_;  // BindDepthBits' copies, by depth buffer address
+    uint64_t writes_ = 0;                               // targets drawn or cleared, for Target::written
     std::unordered_map<uint32_t, uint64_t> target_used_;  // target address to the frame it was last used
     std::array<UsedTarget, 4> recent_used_{};
     uint32_t recent_used_next_ = 0;
+    WriteLatch write_latch_;  // LatchTargetWrite's last look at a bound target
     DrawBinds binds_;
     std::unordered_map<uint64_t, Tex> textures_;  // by data address, a P8 texture's with its palette's above
     std::unordered_map<uint64_t, Tex> pack_textures_;  // texture pack images by key, kept for the run
@@ -831,6 +869,15 @@ private:
     D3D12_BOX frame_box_{};               // the frame's rectangle in the backbuffer, BlitFrame's last
     ComPtr<ID3D12Resource> shot_;         // F12: the frame copied out of the backbuffer, saved at the next present
     uint32_t shot_w_ = 0, shot_h_ = 0;
+    // HDR OUTPUT: the window's display, the back buffers asked for and had, the frame and panel drawn first
+    HdrWatch hdr_watch_;
+    HdrDisplay hdr_;
+    bool hdr_want_ = false;
+    bool hdr_out_ = false;
+    ComPtr<ID3D12Resource> out_[2];
+    D3D12_RESOURCE_STATES out_state_[2] = {};
+    uint32_t out_w_ = 0;
+    uint32_t out_h_ = 0;
     float scale_ = 1.0f;
     // surfaces locked without a wait: copies in flight, the newest finished one goes to guest memory
     struct Late {
@@ -915,10 +962,14 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     if (!CreateRootSignature()) return false;
     CreateFrames();
     CreateGammaLut();
-    // drawn twice a frame in stereoscopic 3D, each time from buffers of its own
-    ready_ = ImGui_ImplDX12_Init(dev_.Get(), kFrames * 2, DXGI_FORMAT_B8G8R8A8_UNORM, ui_heap_.Get(),
-                                 ui_heap_->GetCPUDescriptorHandleForHeapStart(),
-                                 ui_heap_->GetGPUDescriptorHandleForHeapStart());
+    {
+        // a renderer swapped in starts while the window thread runs ImGui
+        std::lock_guard lock(app::UiLock());
+        // drawn twice a frame in stereoscopic 3D, each time from buffers of its own
+        ready_ = ImGui_ImplDX12_Init(dev_.Get(), kFrames * 2, DXGI_FORMAT_B8G8R8A8_UNORM, ui_heap_.Get(),
+                                     ui_heap_->GetCPUDescriptorHandleForHeapStart(),
+                                     ui_heap_->GetGPUDescriptorHandleForHeapStart());
+    }
     LoadSettings();
     LogShaderCompiler();
     Begin();
@@ -1010,7 +1061,8 @@ void D3D12Backend::CreateBackBufferViews() {
 void D3D12Backend::CreateHeaps() {
     srv_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSrvCount, true, srv_heap_);
     smp_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, kSamplerCount, true, smp_heap_);
-    rtv_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kRtvHeapSize, false, rtv_heap_);
+    static_assert(kOutRtv >= kRtvCount + kFrames);
+    rtv_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kOutRtv + 2, false, rtv_heap_);
     dsv_inc_ = CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, kDsvCount, false, dsv_heap_);
     CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true, ui_heap_);
     for (uint32_t i = kRtvCount; i-- > 0;) free_rtv_.push_back(i);
@@ -1355,15 +1407,17 @@ bool D3D12Backend::BindTargets(const State& s) {
     if (rt && ds && (rt->w != ds->w || rt->h != ds->h)) ds = nullptr;
     if (!rt && !ds) return false;
     if (rt) {
-        if (LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
+        if (LatchTargetWrite(write_latch_, *rt)) UploadTarget(*rt, s.rt);
         Transition(rt->res.Get(), rt->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
         rt->drawn = true;
         rt->tick = ++tick_;
+        rt->written = ++writes_;
     }
     if (ds) {
         Transition(ds->res.Get(), ds->state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         ds->drawn = true;
         ds->tick = ++tick_;
+        ds->written = ++writes_;
     }
     if (rt != bound_rt_ || ds != bound_ds_) {
         D3D12_CPU_DESCRIPTOR_HANDLE rh = rt ? Cpu(rtv_heap_.Get(), rt->view, rtv_inc_) : D3D12_CPU_DESCRIPTOR_HANDLE{};
@@ -1553,11 +1607,12 @@ void D3D12Backend::Blit(ID3D12Resource* src, DXGI_FORMAT fmt, const float uvrect
     uint32_t si = EnsureBlitSamplers();
     Alloc cb = Upload(256, 256);
     D3D12_RESOURCE_DESC sd = src->GetDesc();
-    float c[12] = {uvrect[0], uvrect[1], uvrect[2], uvrect[3],
+    float c[24] = {uvrect[0], uvrect[1], uvrect[2], uvrect[3],
                    o.gamma ? 1.0f : 0.0f, o.alpha ? 1.0f : 0.0f, float(o.taps), o.mul,
                    o.fxaa ? 1.0f : 0.0f, 1.0f / float(sd.Width), 1.0f / float(sd.Height), 0.0f};
+    if (o.colour) std::memcpy(c + 12, o.colour, 12 * sizeof(float));  // kBlitHlsl12's COLOUR rows
     std::memcpy(cb.cpu, c, sizeof(c));
-    DrawFullScreen(EnsureBlitPipeline(o.rtv, o.over), cb.gpu, slot, si);
+    DrawFullScreen(EnsureBlitPipeline(o.rtv, o.over, o.colour), cb.gpu, slot, si);
 }
 
 ID3DBlob* D3D12Backend::Compile(const std::string& src, const char* entry, const char* profile, uint64_t& hash) {
@@ -1603,12 +1658,13 @@ D3D12_GRAPHICS_PIPELINE_STATE_DESC D3D12Backend::FullScreenPipelineDesc(ID3DBlob
     return d;
 }
 
-ID3D12PipelineState* D3D12Backend::EnsureBlitPipeline(DXGI_FORMAT rtv, bool over) {
-    auto& pso = blit_psos_[uint64_t(rtv) | uint64_t(over) << 32];
+ID3D12PipelineState* D3D12Backend::EnsureBlitPipeline(DXGI_FORMAT rtv, bool over, bool colour) {
+    auto& pso = blit_psos_[uint64_t(rtv) | uint64_t(over) << 32 | uint64_t(colour) << 33];
     if (pso) return pso.Get();
     uint64_t h;
-    ID3DBlob* vs = Compile(kBlitHlsl12, "vs", "vs_5_0", h);
-    ID3DBlob* ps = Compile(kBlitHlsl12, "psmain", "ps_5_0", h);
+    const char* hlsl = colour ? BlitColourHlsl12() : kBlitHlsl12;
+    ID3DBlob* vs = Compile(hlsl, "vs", "vs_5_0", h);
+    ID3DBlob* ps = Compile(hlsl, "psmain", "ps_5_0", h);
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, rtv);
     if (over) {
         auto& blend = d.BlendState.RenderTarget[0];
@@ -1828,10 +1884,135 @@ ID3D12Resource* D3D12Backend::BindTargetTexture(const State& s, int stage, const
         sv.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 1, 2, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
     // the console reads the pixels it is about to overwrite: give the draw a copy
     if (feedback) return Feedback(t);
+    ID3D12Resource* mips = t.depth || d.levels < 2 ? nullptr : BindTargetMips(d, t, sv);
+    if (mips) return mips;
     Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     if (t.depth) info.shadow = ShadowDepthKind(d.format);
     info.kind = kTex2D;
     return t.res.Get();
+}
+
+void D3D12Backend::ReleaseTargetMips(TargetMips& m) {
+    for (uint32_t view : m.views) free_rtv_.push_back(view);
+    if (m.res) CurrentFrame().garbage.push_back(m.res);
+    m = TargetMips{};
+}
+
+// one texture of t's host size and format with a view per level; false when the views run out
+bool D3D12Backend::CreateTargetMips(TargetMips& m, const Target& t, uint32_t levels) {
+    if (free_rtv_.size() < levels) return false;
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC td = Texture2DDesc(t.fmt, t.w, t.h);
+    td.MipLevels = UINT16(levels);
+    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    D3D12_CLEAR_VALUE cv{t.fmt};
+    m.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, m.state, &cv, IID_PPV_ARGS(&m.res)))) {
+        return false;
+    }
+    m.w = t.w;
+    m.h = t.h;
+    m.fmt = t.fmt;
+    for (uint32_t l = 0; l < levels; l++) {
+        D3D12_RENDER_TARGET_VIEW_DESC rv{};
+        rv.Format = t.fmt;
+        rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        rv.Texture2D.MipSlice = l;
+        m.views.push_back(free_rtv_.back());
+        free_rtv_.pop_back();
+        dev_->CreateRenderTargetView(m.res.Get(), &rv, Cpu(rtv_heap_.Get(), m.views[l], rtv_inc_));
+    }
+    return true;
+}
+
+// the console keeps a texture's levels in one block and a title may draw each as a surface: the host has a target
+// per level, so the draw reads a texture they are all blitted into. Null when level 1 was never drawn
+ID3D12Resource* D3D12Backend::BindTargetMips(const TextureDesc& d, Target& t, D3D12_SHADER_RESOURCE_VIEW_DESC& sv) {
+    constexpr uint32_t kMaxLevels = 16;
+    Target* level[kMaxLevels] = {&t};
+    uint32_t levels = 1;
+    uint64_t newest = t.written;
+    // the host texture has no level past its last halving
+    while (levels < std::min(d.levels, kMaxLevels) && std::max(t.w, t.h) >> levels) {
+        uint32_t gw = std::max(d.width >> levels, 1u);
+        uint32_t gh = std::max(d.height >> levels, 1u);
+        auto it = targets_.find(SizedTargetKey(d.data + LevelOffset(d, levels), false, gw, gh));
+        if (it == targets_.end() || it->second.fmt != t.fmt) break;
+        newest = std::max(newest, it->second.written);
+        level[levels++] = &it->second;
+    }
+    if (levels == 1) return nullptr;
+    TargetMips& m = target_mips_[d.data];
+    if (m.res && (m.w != t.w || m.h != t.h || m.fmt != t.fmt || m.views.size() != levels)) ReleaseTargetMips(m);
+    if (!m.res && !CreateTargetMips(m, t, levels)) return nullptr;
+    if (m.written != newest) {
+        const float whole[4] = {0, 0, 1, 1};
+        Transition(m.res.Get(), m.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        for (uint32_t l = 0; l < levels; l++) {
+            Target& src = *level[l];
+            Transition(src.res.Get(), src.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            SetBlitTarget(Cpu(rtv_heap_.Get(), m.views[l], rtv_inc_), std::max(m.w >> l, 1u), std::max(m.h >> l, 1u));
+            Blit(src.res.Get(), src.fmt, whole, BlitOptions{.alpha = true, .rtv = m.fmt});
+        }
+        m.written = newest;
+    }
+    Transition(m.res.Get(), m.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    sv.Texture2D.MipLevels = levels;
+    return m.res.Get();
+}
+
+// z's D24S8 words drawn into a colour copy of the corner d covers, made again when that changes size
+ID3D12Resource* D3D12Backend::BindDepthBits(const TextureDesc& d, Target& z, int stage, DrawTextures& stages) {
+    if (&z == draw_ds_) return nullptr;
+    ID3D12PipelineState* pso = EnsurePassPipeline(kDepthBitsHlsl, "psmain", kBgra, -1);
+    if (!pso) return nullptr;
+    // the texture reads the surface's rows from its start, at the surface's pitch
+    uint32_t w = std::min(z.w, (z.w * d.width + z.gw - 1) / z.gw);
+    uint32_t h = std::min(z.h, (z.h * d.height + z.gh - 1) / z.gh);
+    Target& b = depth_bits_[z.data];
+    if (b.res && (b.w != w || b.h != h)) {
+        CurrentFrame().garbage.push_back(b.res);
+        free_rtv_.push_back(b.view);
+        b = Target{};
+    }
+    if (!b.res) {
+        b.w = w;
+        b.h = h;
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC td = Texture2DDesc(kBgra, b.w, b.h);
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        D3D12_CLEAR_VALUE cv{kBgra};
+        b.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, b.state, &cv,
+                                                 IID_PPV_ARGS(&b.res))) ||
+            !CreateTargetView(b)) {
+            depth_bits_.erase(z.data);
+            return nullptr;
+        }
+    }
+    Transition(z.res.Get(), z.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    Transition(b.res.Get(), b.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    uint32_t slot = AllocSrvSlots(2);
+    D3D12_SHADER_RESOURCE_VIEW_DESC zv{};
+    zv.Format = kDepthRead;
+    zv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    zv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    zv.Texture2D.MipLevels = 1;
+    dev_->CreateShaderResourceView(z.res.Get(), &zv, Cpu(srv_heap_.Get(), slot, srv_inc_));
+    zv.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    zv.Texture2D.PlaneSlice = 1;
+    dev_->CreateShaderResourceView(z.res.Get(), &zv, Cpu(srv_heap_.Get(), slot + 1, srv_inc_));
+    Alloc cb = Upload(256, 256);
+    float opts[4] = {g_reversed_depth ? 1.0f : 0.0f, z.wscale};
+    std::memcpy(cb.cpu, opts, sizeof(opts));
+    SetBlitTarget(Cpu(rtv_heap_.Get(), b.view, rtv_inc_), b.w, b.h);
+    DrawFullScreen(pso, cb.gpu, slot);
+    Transition(b.res.Get(), b.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    stages.rt[stage] = true;
+    stages.info[stage].flags |= kTexTarget;
+    stages.info[stage].kind = kTex2D;
+    stages.sv[stage].Format = kBgra;
+    return b.res.Get();
 }
 
 bool SameTexture(const Tex& tx, const TextureDesc& d) {
@@ -1978,6 +2159,7 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
             g_perf.texups++;
             g_perf.texup_bytes += total;
             tx.sig = sig;
+            tx.whole = Hash(p, total);
             UploadTexture(tx, d, fi, p, colours, same);
             tx.pack_gen = 0;
             tx.text = text_image.load() && d.format == 0x1D && d.linear && !d.cube ? TextImageFor(d, p) : 0;
@@ -2169,9 +2351,21 @@ ID3D12Resource* D3D12Backend::BindTexture(const State& s, int stage, DrawTexture
     bool box = true;
     if (ext_) ext_->Sample(d.data, fi.depth, stage, alt, stages.k[stage], box);
     auto tit = FindSampled(SizedTargetKey(d.data, fi.depth, d.width, d.height) | alt);
-    if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed) {
+    bool flat = !d.cube && d.depth == 1;
+    // 32 bit colour over a depth buffer's memory reads its words; its key may carry sizes and extension bits
+    Target* z = nullptr;
+    if (!fi.depth && !fi.swizzled && fi.bits == 32 && flat) {
+        for (auto& [key, t] : targets_) {
+            if (t.depth && t.data == d.data && (!z || t.written > z->written)) z = &t;
+        }
+    }
+    // the memory holds whichever was written last
+    bool colour = tit != targets_.end() && flat && !fi.compressed;
+    if (colour && !(z && z->written > tit->second.written)) {
         return BindTargetTexture(s, stage, d, tit->second, box, stages);
     }
+    if (z) return BindDepthBits(d, *z, stage, stages);
+    // the right eye's draw uses the left's guest texture, as uploaded for it
     SharedTexture& shared = shared_[stage];
     if (recording_right_ && shared.bound) {
         info = shared.info;
@@ -2195,10 +2389,9 @@ D3D12_SAMPLER_DESC StageSampler(const State& s, int i, const DrawTextures& stage
     D3D12_FILTER_TYPE fmag = lin(mag) ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
     D3D12_FILTER_TYPE fmip = mip == kTexfLinear ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
     sd.Filter = D3D12_FILTER(fmin << 4 | fmag << 2 | fmip);
-    bool anisotropic = min == kTexfAnisotropic || mag == kTexfAnisotropic;
-    uint32_t an = anisotropic ? std::max<uint32_t>(t[kTssMaxAnisotropy], 1) : 1;
-    // forced only where the title filters across mip levels and the texture has them
-    if (aniso && lin(min) && mip && stages.sv[i].Texture2D.MipLevels > 1 && !stages.info[i].shadow) an = aniso;
+    // OFF is off; the setting applies only where the title filters across mip levels and the texture has them
+    bool forced = aniso && lin(min) && mip && stages.sv[i].Texture2D.MipLevels > 1 && !stages.info[i].shadow;
+    uint32_t an = forced ? aniso : 1;
     if (an > 1) {
         sd.Filter = D3D12_FILTER_ANISOTROPIC;
         sd.MaxAnisotropy = std::min<uint32_t>(an, 16);
@@ -2347,6 +2540,15 @@ void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
     binds_.dc = last_dc_gpu_;
 }
 
+// guest memory no longer holds the bytes uploaded: the change check missed a write
+bool D3D12Backend::StaleTexture(const State& s, int stage, const TextureDesc& d) {
+    StagePalette palette;
+    ReadStagePalette(s, stage, d, palette);
+    auto it = textures_.find(uint64_t(palette.va) << 32 | d.data);
+    if (it == textures_.end() || !it->second.whole) return false;
+    return Hash(kernel::HostPtr(d.data), TotalSize(d)) != it->second.whole;
+}
+
 void D3D12Backend::CaptureTextures(const State& s, const DrawTextures& stages) {
     for (int i = 0; i < 4; i++) {
         ID3D12Resource* res = stages.res[i];
@@ -2358,6 +2560,8 @@ void D3D12Backend::CaptureTextures(const State& s, const DrawTextures& stages) {
                 s.tss[size_t(i)][kTssAddressV], s.tss[size_t(i)][kTssBorderColor], s.tss[size_t(i)][kTssMinFilter],
                 s.tss[size_t(i)][kTssMagFilter], s.tss[size_t(i)][kTssMipFilter], s.tss[size_t(i)][kTssMaxMipLevel],
                 stages.info[i].flags);
+        if (res) fprintf(cap_.file, " mips %u", stages.sv[i].Texture2D.MipLevels);
+        if (res && !tg && StaleTexture(s, i, d)) fprintf(cap_.file, " stale");
         if (res && !tg && stages.info[i].kind == kTex2D && cap_.seen.insert(d.data).second) {
             cap_tex_.push_back({res, stages.sv[i].Format, d.data, d.width, d.height});
         }
@@ -2398,7 +2602,8 @@ void D3D12Backend::SetTextureViewsAndSamplers(const State& s, const Assembled& a
     if (views != binds_.views) cl_->SetGraphicsRootDescriptorTable(2, Gpu(srv_heap_.Get(), views, srv_inc_));
     binds_.views = views;
     bool fixed = !a.pretransformed && !((s.vs_handle & 1) && s.vs && !s.vs->program.empty());
-    uint32_t samplers = EnsureStageSamplers(s, stages, AnyStageWraps(s) && UnitTexcoords(a), fixed);
+    bool clamp = AnyStageWraps(s) && UnitTexcoords(a) && !ProgramMovesTexcoords(s);
+    uint32_t samplers = EnsureStageSamplers(s, stages, clamp, fixed);
     if (samplers != binds_.samplers) cl_->SetGraphicsRootDescriptorTable(3, Gpu(smp_heap_.Get(), samplers, smp_inc_));
     binds_.samplers = samplers;
 }
@@ -2831,9 +3036,12 @@ void D3D12Backend::DrawEye(const State& s, uint32_t prim, uint32_t count, const 
     skip_draw_ = false;
     FillStereoConstants(s, a, stages, k, size, c);
     if (skip_draw_) return;
+    if (sh.quad) FillQuadConstants(a, c);
     UploadConstants(s, sh, k, stages, size, c);
     if (ext_) binds_ = {};
     if (stereo::g_on && !eye_) NoteProjection(s, sh, k, size, c);
+    // a z buffer draw into a w buffer (HUD quads) leaves its scale alone
+    if (bound_ds_ && k.zwrite && c.zparams[0] > 0) bound_ds_->wscale = c.zparams[0];
 
     if (capture) {
         WriteDrawLine(cap_, s, {prim, count, bound_ds_ ? s.zs.data : 0}, k, c);
@@ -2940,7 +3148,9 @@ void D3D12Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
         Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
         Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
         for (Target* t : {rt, ds}) {
-            if (t) ClearTarget(*t, s, c, rs);
+            if (!t) continue;
+            ClearTarget(*t, s, c, rs);
+            t->written = ++writes_;
         }
     }
     eye_ = 0;
@@ -2981,6 +3191,7 @@ void D3D12Backend::CopyByDraw(const Target& src_t, ID3D12Resource* src_res, D3D1
     }
     dst_t.drawn = true;
     dst_t.tick = ++tick_;
+    dst_t.written = ++writes_;
     bound_rt_ = bound_ds_ = nullptr;
 }
 
@@ -3019,6 +3230,7 @@ void D3D12Backend::CopyByRegion(const Target& src_t, ID3D12Resource* src_res, D3
     }
     dst_t.drawn = true;
     dst_t.tick = ++tick_;
+    dst_t.written = ++writes_;
     bound_rt_ = bound_ds_ = nullptr;
 }
 
@@ -3070,16 +3282,31 @@ void D3D12Backend::ResizeSwap() {
     GetClientRect(hwnd, &rc);
     uint32_t w = std::max<LONG>(rc.right - rc.left, 1);
     uint32_t h = std::max<LONG>(rc.bottom - rc.top, 1);
-    if (w == bb_w_ && h == bb_h_) return;
+    // stereoscopic 3D draws its views into a BGRA back buffer: no HDR10 swap chain there
+    bool hdr = hdr_.on && app::Get().hdr_output && app::Get().stereo_mode == stereo::kOff;
+    if (w == bb_w_ && h == bb_h_ && hdr == hdr_want_) return;
     Flush();
     for (auto& f : frames_) {
         if (f.fence) WaitFence(f.fence);
     }
     for (auto& b : bb_) b.Reset();
-    swap_->ResizeBuffers(kFrames, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+    hdr_want_ = hdr;
+    hdr_out_ = hdr && ResizeBackBuffers(w, h, kHdr10Format, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+    if (!hdr_out_) ResizeBackBuffers(w, h, kBgra, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    if (hdr && !hdr_out_) LOGR("Display HDR: the swap chain can't show HDR10, SDR it is");
     CreateBackBufferViews();
     bb_w_ = w;
     bb_h_ = h;
+}
+
+// false when the swap chain can't present in that colour space
+bool D3D12Backend::ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space) {
+    UINT flags = tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    if (FAILED(swap_->ResizeBuffers(kFrames, w, h, fmt, flags))) return false;
+    UINT support = 0;
+    swap_->CheckColorSpaceSupport(space, &support);
+    if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) return false;
+    return SUCCEEDED(swap_->SetColorSpace1(space));
 }
 
 void D3D12Backend::FinishCapture(const Surface& front) {
@@ -3195,7 +3422,8 @@ void D3D12Backend::BlitFrame(Target& t, D3D12_CPU_DESCRIPTOR_HANDLE bb) {
         cl_->RSSetViewports(1, &vp);
         cl_->RSSetScissorRects(1, &scissor);
         binds_ = {};
-        Blit(t.res.Get(), t.fmt, uv, {.gamma = gamma_, .taps = taps, .fxaa = s.fxaa});
+        float rows[12];
+        Blit(t.res.Get(), t.fmt, uv, {.gamma = gamma_, .taps = taps, .fxaa = s.fxaa, .colour = FrameColour(rows) ? rows : nullptr});
         frame_box_ = {UINT(std::lround(vp.TopLeftX)), UINT(std::lround(vp.TopLeftY)), 0,
                       UINT(std::lround(vp.TopLeftX + vw)), UINT(std::lround(vp.TopLeftY + vh)), 1};
         return;
@@ -3239,13 +3467,15 @@ void D3D12Backend::BlitFrame(Target& t, D3D12_CPU_DESCRIPTOR_HANDLE bb) {
     cl_->RSSetViewports(1, &vp);
     cl_->RSSetScissorRects(1, &scissor);
     binds_ = {};
+    float rows[12];
+    const float* colour = FrameColour(rows) ? rows : nullptr;  // the title's matrix on the shown frame (not under RCAS)
     if (rcas) {
         // 0 to 100% is 2 to 0 stops below the strongest
         float stops = 2.0f * (1.0f - float(std::min(s.sharpening, 100u)) / 100.0f);
         float c[20] = {std::exp2(-stops), 0, x0, y0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, gamma_ ? 1.0f : 0.0f, 0, 0, 0};
         FsrPass("rcas", out, kBgra, c);
     } else {
-        Blit(out, kBgra, uv, {.gamma = gamma_});
+        Blit(out, kBgra, uv, {.gamma = gamma_, .colour = colour});
     }
 }
 
@@ -3380,21 +3610,73 @@ void D3D12Backend::DrawFrame(Target* const eyes[2], uint32_t bi) {
     D3D12_CPU_DESCRIPTOR_HANDLE rh = Cpu(rtv_heap_.Get(), kRtvCount + bi, rtv_inc_);
     float black[4] = {0, 0, 0, 1};
     cl_->ClearRenderTargetView(rh, black, 0, nullptr);
-    cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
-    bound_rt_ = bound_ds_ = nullptr;
     if (stereo::g_on) {
         DrawStereoFrame(eyes, bi, bs, t && g_screenshot.exchange(false));
         Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_PRESENT);
         return;
     }
-    if (t) BlitFrame(*t, rh);
-    if (t && g_screenshot.exchange(false)) {
-        CopyScreenshot(bb_[bi].Get(), bs);
+    if (hdr_out_ && EnsureOutTargets()) {
+        DrawHdr10Frame(t, rh, t && g_screenshot.exchange(false));
+    } else {
         cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
+        bound_rt_ = bound_ds_ = nullptr;
+        if (t) BlitFrame(*t, rh);
+        if (t && g_screenshot.exchange(false)) {
+            CopyScreenshot(bb_[bi].Get(), bs);
+            cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
+        }
+        BuildUi();
+        DrawUi();
     }
+    Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_PRESENT);
+}
+
+// HDR OUTPUT's frame and panel targets at the back buffers' size
+bool D3D12Backend::EnsureOutTargets() {
+    if (out_[1] && out_w_ == bb_w_ && out_h_ == bb_h_) return true;
+    out_w_ = bb_w_;
+    out_h_ = bb_h_;
+    for (int i = 0; i < 2; i++) {
+        if (out_[i]) CurrentFrame().garbage.push_back(std::move(out_[i]));
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC d = Texture2DDesc(kBgra, bb_w_, bb_h_);
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        out_state_[i] = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, out_state_[i], nullptr,
+                                                 IID_PPV_ARGS(&out_[i])))) {
+            LOGE("d3d12: no %ux%u HDR output target", bb_w_, bb_h_);
+            out_[1].Reset();
+            return false;
+        }
+        dev_->CreateRenderTargetView(out_[i].Get(), nullptr, Cpu(rtv_heap_.Get(), kOutRtv + i, rtv_inc_));
+    }
+    return true;
+}
+
+// the frame and the panel each into a target of their own, then both into the back buffer as HDR10
+void D3D12Backend::DrawHdr10Frame(Target* t, D3D12_CPU_DESCRIPTOR_HANDLE bb, bool shot) {
+    D3D12_CPU_DESCRIPTOR_HANDLE frame = Cpu(rtv_heap_.Get(), kOutRtv, rtv_inc_);
+    D3D12_CPU_DESCRIPTOR_HANDLE panel = Cpu(rtv_heap_.Get(), kOutRtv + 1, rtv_inc_);
+    float black[4] = {0, 0, 0, 1};
+    float clear[4] = {0, 0, 0, 0};
+    for (int i = 0; i < 2; i++) Transition(out_[i].Get(), out_state_[i], D3D12_RESOURCE_STATE_RENDER_TARGET);
+    cl_->ClearRenderTargetView(frame, black, 0, nullptr);
+    cl_->ClearRenderTargetView(panel, clear, 0, nullptr);
+    cl_->OMSetRenderTargets(1, &frame, FALSE, nullptr);
+    bound_rt_ = bound_ds_ = nullptr;
+    if (t) BlitFrame(*t, frame);
+    if (t && shot) CopyScreenshot(out_[0].Get(), out_state_[0]);  // the frame alone, without the overlays
+    cl_->OMSetRenderTargets(1, &panel, FALSE, nullptr);
+    bound_rt_ = bound_ds_ = nullptr;
     BuildUi();
     DrawUi();
-    Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_PRESENT);
+    // DrawUi left ImGui's heap bound
+    Begin();
+    for (int i = 0; i < 2; i++) Transition(out_[i].Get(), out_state_[i], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    ID3D12Resource* const src[3] = {out_[0].Get(), out_[1].Get(), nullptr};
+    const DXGI_FORMAT fmt[3] = {kBgra, kBgra, kBgra};
+    float p[8] = {hdr_.paper, hdr_.peak};
+    Pass(kHdr10Hlsl, "psmain", kHdr10Format, bb, bb_w_, bb_h_, src, fmt, p, -1);
 }
 
 void D3D12Backend::ReleaseOldTextures() {
@@ -3551,6 +3833,7 @@ void D3D12Backend::Present(const Surface& front) {
     } else if (g_capture.exchange(false) && CaptureOn()) {
         StartCapture(cap_);
     }
+    hdr_ = hdr_watch_.Update();
     if (diag::Perf() && gpu_marks_) GpuMark(1);
     ResizeSwap();
     Target* eyes[2] = {};
@@ -3748,6 +4031,8 @@ void D3D12Backend::ApplySettings() {
         Flush();
         for (auto& [key, tg] : targets_) (tg.depth ? free_dsv_ : free_rtv_).push_back(tg.view);
         targets_.clear();
+        for (auto& [data, m] : target_mips_) ReleaseTargetMips(m);
+        target_mips_.clear();
         scale_ = want;
         if (ext_) ext_->Reset(*this);
         bound_rt_ = bound_ds_ = nullptr;

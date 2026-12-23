@@ -3,12 +3,9 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
-#include <utility>
 #include <vector>
 
-namespace input {
-struct Pad;
-}
+#include "app/game_info.h"
 
 // the host side: window, settings
 namespace app {
@@ -30,6 +27,7 @@ struct Settings {
     uint32_t render_percent = 100;   // of the output height
     uint32_t fps_cap = 60;           // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
     bool vsync = true;
+    bool hdr_output = false;         // HDR10 on a display with Windows HDR on
     uint32_t aniso = 0;              // 0 as the game asks
     bool fxaa = false;               // FXAA on the presented frame
     bool fsr = true;                 // a frame stretched up to the output: FSR 1 upscaling instead of bilinear
@@ -101,6 +99,8 @@ bool Widescreen();
 // (ultrawide monitors), so a game that widens its view to match fills the screen
 float PresentAspect();
 const char* StereoModeName(uint32_t mode);  // as the settings file has it
+// any thread: the shape the frame is shown at, GameInfo::frame_aspect, else the console's 16:9 or 4:3
+float FrameAspect();
 
 std::filesystem::path ExeDir();
 // the game in assets (game_files.cpp): its folder and this executable's xbe, from the extracted files or a disc
@@ -138,39 +138,6 @@ std::string TakeNote();  // a note posted since the last call, once; empty witho
 
 // held around ImGui: the window thread's messages and the renderer's frame
 std::recursive_mutex& UiLock();
-
-// what the game repo defines once
-struct Option {  // a setting in the settings file, flag or value
-    const char* key;
-    bool* flag;
-    uint32_t* value;
-};
-struct GameInfo {
-    const wchar_t* title;        // window and splash
-    const wchar_t* short_title;  // message boxes
-    const wchar_t* name;         // window classes, crash dumps, handover event
-    const char* log;             // log prefix
-    const char* settings;        // settings file beside the exe
-    const wchar_t* splash;       // .bmp or .png beside the exe
-    const wchar_t* missing;      // message when neither the game files nor a disc image are found
-    std::vector<std::pair<const char*, const char*>> images;  // xbe file name, executable name
-    std::vector<Option> options;
-    // the settings file's toml::table, for what options cannot hold
-    void (*load)(const void* table);
-    void (*save)(void* table);
-    void (*init)();                // after the settings load, before the window and boot
-    void (*loaded)();              // image in memory, before its entry runs
-    void (*window)(void* hwnd);    // the game window is up, before boot
-    // window thread, each message after ImGui's; true returns result instead of the host's handling
-    bool (*message)(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result);
-    void (*ui)(double fps);        // each frame inside the ImGui frame, UiLock held
-    void (*pad)(int port, input::Pad& pad);  // a polled pad before the game gets it
-    void (*rumble)(int port, uint16_t& left, uint16_t& right);
-    // xbe file name, SHA-1: other releases the executable runs, each from its own [xbe] named config
-    std::vector<std::pair<const char*, const char*>> releases;
-    const char* version = nullptr;  // the release, in the log's first line
-};
-extern const GameInfo kGame;
 
 // sleeps out the rest of the frame for the fps cap
 void Pace();

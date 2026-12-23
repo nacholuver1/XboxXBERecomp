@@ -89,6 +89,7 @@ void Load() {
     s.render_percent = t["render_percent"].value_or(s.render_percent);
     s.fps_cap = t["fps_cap"].value_or(s.fps_cap);
     s.vsync = t["vsync"].value_or(s.vsync);
+    s.hdr_output = t["hdr_output"].value_or(s.hdr_output);
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
     s.fxaa = t["fxaa"].value_or(s.fxaa);
     s.fsr = t["fsr"].value_or(s.fsr);
@@ -163,6 +164,7 @@ toml::table Table() {
                   {"render_percent", int64_t(s.render_percent)},
                   {"fps_cap", int64_t(s.fps_cap)},
                   {"vsync", s.vsync},
+                  {"hdr_output", s.hdr_output},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"fxaa", s.fxaa},
                   {"fsr", s.fsr},
@@ -201,9 +203,10 @@ toml::table Table() {
                   {"accepted_release", s.accepted_release},
                   {"audio_output", int64_t(s.audio_output)},
                   {"language", int64_t(s.language)}};
+    // a game option under a runtime key is the one kept
     for (const Option& o : kGame.options) {
-        if (o.flag) t.insert(o.key, *o.flag);
-        else t.insert(o.key, int64_t(*o.value));
+        if (o.flag) t.insert_or_assign(o.key, *o.flag);
+        else t.insert_or_assign(o.key, int64_t(*o.value));
     }
     if (kGame.save) kGame.save(&t);
     return t;
@@ -328,6 +331,11 @@ std::string TakeNote() {
     });
     std::lock_guard<std::mutex> guard(g_note_lock);
     return std::exchange(g_note, {});
+}
+
+float FrameAspect() {
+    if (kGame.frame_aspect) return kGame.frame_aspect();
+    return Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
 }
 
 float RenderScale(uint32_t guest_height) {

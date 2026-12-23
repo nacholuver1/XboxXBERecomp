@@ -244,7 +244,7 @@ public:
     void SyncLate(uint32_t data) override;
     bool DeliverLate(uint32_t data) override;
     void RecordLate(uint32_t data) override;
-    void Flush() override { ctx_->Flush(); }
+    void Flush() override;
     void SetGamma(const uint8_t* ramp) override;
     void ClearReport() override { counted_.clear(); }
     void GetReport(uint32_t report) override { reports_.push_back({report, counted_}); }
@@ -255,6 +255,9 @@ private:
     bool CreateDevice();
     bool CreateSwapChain(HWND hwnd);
     void CreateBackBufferView();
+    bool ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space);
+    bool EnsureOutTargets();
+    void DrawHdr10Frame(Target* t);
     void CreateBuffers();
     void CreatePassStates();
 
@@ -315,6 +318,7 @@ private:
     void EndCountedDraw(uint32_t query);
     float SamplesPerPixel() const;
     void DeliverReports();
+    void WaitIdle();
 
     // Clear's arguments past the state
     struct ClearArgs {
@@ -376,6 +380,16 @@ private:
     bool ready_ = false;  // ImGui's renderer is set up
     uint32_t bb_w_ = 0;
     uint32_t bb_h_ = 0;
+    // HDR OUTPUT: the window's display, the back buffers asked for and had, the frame and panel drawn first
+    HdrWatch hdr_watch_;
+    HdrDisplay hdr_;
+    bool hdr_want_ = false;
+    bool hdr_out_ = false;
+    ComPtr<ID3D11Texture2D> out_[2];
+    ComPtr<ID3D11RenderTargetView> out_rtv_[2];
+    ComPtr<ID3D11ShaderResourceView> out_srv_[2];
+    uint32_t out_w_ = 0;
+    uint32_t out_h_ = 0;
 
     // vertices and indices in one ring, constants per draw
     ComPtr<ID3D11Buffer> ring_;
@@ -411,6 +425,7 @@ private:
     std::unordered_map<uint32_t, uint64_t> target_used_;  // target address to the frame it was last used
     std::array<UsedTarget, 4> recent_used_{};
     uint32_t recent_used_next_ = 0;
+    WriteLatch write_latch_;  // LatchTargetWrite's last look at a bound target
     std::unordered_map<uint64_t, Tex> textures_;  // by data address, a P8 texture's with its palette's above
     std::unordered_map<uint64_t, Tex> pack_textures_;  // texture pack images by key, kept for the run
     Target* bound_rt_ = nullptr;
@@ -460,6 +475,7 @@ private:
     uint32_t query_next_ = 0;
     std::vector<Query> counted_;  // since the last ClearReport
     std::deque<Report> reports_;
+    ComPtr<ID3D11Query> idle_;  // Flush waits for it
 
     CaptureLog cap_;
     struct CapTex {
@@ -487,7 +503,11 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     CreateBackBufferView();
     CreateBuffers();
     CreatePassStates();
-    ready_ = ImGui_ImplDX11_Init(dev_.Get(), ctx_.Get());
+    {
+        // a renderer swapped in starts while the window thread runs ImGui
+        std::lock_guard lock(app::UiLock());
+        ready_ = ImGui_ImplDX11_Init(dev_.Get(), ctx_.Get());
+    }
     scale_ = app::RenderScale(guest_h_);
     texturedumper::Update();
     LOGI("d3d11: %ux%u guest, %ux%u window, render scale %.3f", width, height, bb_w_, bb_h_, scale_);
@@ -730,12 +750,15 @@ void D3D11Backend::BindPass(const Pass& pass, const void* constants, size_t byte
 }
 
 constexpr uint64_t kBlitPassKey = 0xB117;
+constexpr uint64_t kBlitColourPassKey = 0xB118;
 
 void D3D11Backend::Blit(ID3D11ShaderResourceView* src, const float uvrect[4], const BlitOptions& o) {
-    const Pass* pass = EnsurePass(kBlitPassKey, kBlitHlsl, "vs", "psmain");
+    const Pass* pass = o.colour ? EnsurePass(kBlitColourPassKey, BlitColourHlsl(), "vs", "psmain")
+                                : EnsurePass(kBlitPassKey, kBlitHlsl, "vs", "psmain");
     if (!pass) return;
-    float c[8] = {uvrect[0], uvrect[1], uvrect[2], uvrect[3],
-                  o.gamma ? 1.0f : 0.0f, o.alpha ? 1.0f : 0.0f, float(o.taps), o.mul};
+    float c[20] = {uvrect[0], uvrect[1], uvrect[2], uvrect[3],
+                   o.gamma ? 1.0f : 0.0f, o.alpha ? 1.0f : 0.0f, float(o.taps), o.mul};
+    if (o.colour) std::memcpy(c + 8, o.colour, 12 * sizeof(float));
     ID3D11ShaderResourceView* views[2] = {src, lut_srv_.Get()};
     ctx_->PSSetShaderResources(0, 2, views);
     BindPass(*pass, c, sizeof(c));
@@ -931,7 +954,7 @@ bool D3D11Backend::BindTargets(const State& s) {
     if (rt && ds && (rt->w != ds->w || rt->h != ds->h)) ds = nullptr;
     if (!rt && !ds) return false;
     if (rt) {
-        if (LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
+        if (LatchTargetWrite(write_latch_, *rt)) UploadTarget(*rt, s.rt);
         rt->drawn = true;
     }
     if (ds) ds->drawn = true;
@@ -1360,10 +1383,9 @@ D3D11_SAMPLER_DESC StageSampler(const State& s, int i, const DrawTextures& stage
     D3D11_FILTER_TYPE fmag = lin(mag) ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT;
     D3D11_FILTER_TYPE fmip = mip == kTexfLinear ? D3D11_FILTER_TYPE_LINEAR : D3D11_FILTER_TYPE_POINT;
     sd.Filter = D3D11_FILTER(fmin << 4 | fmag << 2 | fmip);
-    bool anisotropic = min == kTexfAnisotropic || mag == kTexfAnisotropic;
-    uint32_t an = anisotropic ? std::max<uint32_t>(t[kTssMaxAnisotropy], 1) : 1;
-    // forced only where the title filters across mip levels and the texture has them
-    if (aniso && lin(min) && mip && stages.levels[i] > 1 && !stages.info[i].shadow) an = aniso;
+    // OFF is off; the setting applies only where the title filters across mip levels and the texture has them
+    bool forced = aniso && lin(min) && mip && stages.levels[i] > 1 && !stages.info[i].shadow;
+    uint32_t an = forced ? aniso : 1;
     if (an > 1) {
         sd.Filter = D3D11_FILTER_ANISOTROPIC;
         sd.MaxAnisotropy = std::min<uint32_t>(an, 16);
@@ -1393,7 +1415,7 @@ D3D11_SAMPLER_DESC StageSampler(const State& s, int i, const DrawTextures& stage
 void D3D11Backend::SetTextureViewsAndSamplers(const State& s, const Assembled& a, DrawTextures& stages) {
     ctx_->PSSetShaderResources(0, 4, stages.srv);
     bool fixed = !a.pretransformed && !((s.vs_handle & 1) && s.vs && !s.vs->program.empty());
-    bool clamp = AnyStageWraps(s) && UnitTexcoords(a);
+    bool clamp = AnyStageWraps(s) && UnitTexcoords(a) && !ProgramMovesTexcoords(s);
     uint32_t aniso = app::Get().aniso;
     D3D11_SAMPLER_DESC sd[4];
     for (int i = 0; i < 4; i++) sd[i] = StageSampler(s, i, stages, clamp, fixed, aniso);
@@ -1516,6 +1538,7 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     GuestExtent size;
     SurfaceSize(bound_rt_ ? s.rt : s.zs, size.w, size.h);
     DrawConstants c{};
+    if (sh.quad) FillQuadConstants(a, c);
     UploadConstants(s, sh, k, stages, size, c);
     if (cap_.file) {
         WriteDrawLine(cap_, s, {prim, count, bound_ds_ ? s.zs.data : 0}, k, c);
@@ -1595,6 +1618,23 @@ void D3D11Backend::DeliverReports() {
         kernel::W32(r.va + kStatus, 0);
         reports_.pop_front();
     }
+}
+
+// the GPU is idle after it: every report asked for so far is written, as a title waiting on one expects
+void D3D11Backend::Flush() {
+    WaitIdle();
+    DeliverReports();
+}
+
+// Direct3D 11 has no fence to wait on: an event query ends what was sent, a read without DONOTFLUSH sends it
+void D3D11Backend::WaitIdle() {
+    D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+    if (!idle_ && FAILED(dev_->CreateQuery(&qd, &idle_))) {
+        ctx_->Flush();
+        return;
+    }
+    ctx_->End(idle_.Get());
+    while (ctx_->GetData(idle_.Get(), nullptr, 0, 0) == S_FALSE) SwitchToThread();
 }
 
 // rs: the rects buffer, reused across targets
@@ -1797,17 +1837,34 @@ void D3D11Backend::ResizeSwap() {
     GetClientRect(hwnd, &rc);
     uint32_t w = std::max<LONG>(rc.right - rc.left, 1);
     uint32_t h = std::max<LONG>(rc.bottom - rc.top, 1);
-    if (w == bb_w_ && h == bb_h_) return;
+    bool hdr = hdr_.on && app::Get().hdr_output;
+    if (w == bb_w_ && h == bb_h_ && hdr == hdr_want_) return;
     // the context lets go of the back buffer first
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
     bb_rtv_.Reset();
     ctx_->Flush();
-    UINT flags = tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
-    if (FAILED(swap_->ResizeBuffers(kSwapBuffers, w, h, kBgra, flags))) LOGE("d3d11: back buffers not resized");
+    hdr_want_ = hdr;
+    hdr_out_ = hdr && ResizeBackBuffers(w, h, kHdr10Format, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+    if (!hdr_out_ && !ResizeBackBuffers(w, h, kBgra, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)) {
+        LOGE("d3d11: back buffers not resized");
+    }
+    if (hdr && !hdr_out_) LOGR("Display HDR: the swap chain can't show HDR10, SDR it is");
     CreateBackBufferView();
     bb_w_ = w;
     bb_h_ = h;
+}
+
+// false when the swap chain can't present in that colour space
+bool D3D11Backend::ResizeBackBuffers(uint32_t w, uint32_t h, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE space) {
+    UINT flags = tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    if (FAILED(swap_->ResizeBuffers(kSwapBuffers, w, h, fmt, flags))) return false;
+    ComPtr<IDXGISwapChain3> swap3;
+    if (FAILED(swap_.As(&swap3))) return space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    UINT support = 0;
+    swap3->CheckColorSpaceSupport(space, &support);
+    if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) return false;
+    return SUCCEEDED(swap3->SetColorSpace1(space));
 }
 
 void D3D11Backend::UploadGammaRamp() {
@@ -1828,9 +1885,7 @@ void D3D11Backend::UploadGammaRamp() {
 }
 
 void D3D11Backend::BlitFrame(Target& t) {
-    // 16:9 when the console reports a widescreen display, else 4:3
-    bool wide = app::Widescreen();
-    float aspect = wide ? 16.0f / 9.0f : 4.0f / 3.0f;
+    float aspect = app::FrameAspect();
     float w = float(bb_w_);
     float h = float(bb_h_);
     float vw = std::min(w, h * aspect);
@@ -1840,7 +1895,8 @@ void D3D11Backend::BlitFrame(Target& t) {
     D3D11_RECT scissor{0, 0, LONG(bb_w_), LONG(bb_h_)};
     ctx_->RSSetViewports(1, &vp);
     ctx_->RSSetScissorRects(1, &scissor);
-    Blit(t.srv.Get(), uv, {.gamma = gamma_});
+    float rows[12];
+    Blit(t.srv.Get(), uv, {.gamma = gamma_, .colour = FrameColour(rows) ? rows : nullptr});
 }
 
 void D3D11Backend::RenderUi() {
@@ -1856,12 +1912,70 @@ void D3D11Backend::RenderUi() {
 void D3D11Backend::DrawFrame(Target* t) {
     float black[4] = {0, 0, 0, 1};
     ctx_->ClearRenderTargetView(bb_rtv_.Get(), black);
-    ID3D11RenderTargetView* bb = bb_rtv_.Get();
-    ctx_->OMSetRenderTargets(1, &bb, nullptr);
+    if (hdr_out_ && EnsureOutTargets()) {
+        DrawHdr10Frame(t);
+    } else {
+        ID3D11RenderTargetView* bb = bb_rtv_.Get();
+        ctx_->OMSetRenderTargets(1, &bb, nullptr);
+        bound_rt_ = bound_ds_ = nullptr;
+        if (t) BlitFrame(*t);
+        RenderUi();
+    }
+    constants_held_ = false;
+}
+
+// HDR OUTPUT's frame and panel targets at the back buffers' size
+bool D3D11Backend::EnsureOutTargets() {
+    if (out_[1] && out_w_ == bb_w_ && out_h_ == bb_h_) return true;
+    out_w_ = bb_w_;
+    out_h_ = bb_h_;
+    for (int i = 0; i < 2; i++) {
+        out_rtv_[i].Reset();
+        out_srv_[i].Reset();
+        out_[i].Reset();
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = bb_w_;
+        d.Height = bb_h_;
+        d.MipLevels = d.ArraySize = 1;
+        d.Format = kBgra;
+        d.SampleDesc.Count = 1;
+        d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(dev_->CreateTexture2D(&d, nullptr, &out_[i])) ||
+            FAILED(dev_->CreateRenderTargetView(out_[i].Get(), nullptr, &out_rtv_[i])) ||
+            FAILED(dev_->CreateShaderResourceView(out_[i].Get(), nullptr, &out_srv_[i]))) {
+            LOGE("d3d11: no %ux%u HDR output target", bb_w_, bb_h_);
+            out_[1].Reset();
+            return false;
+        }
+    }
+    return true;
+}
+
+constexpr uint64_t kHdr10PassKey = 0x4D10;
+
+// the frame and the panel each into a target of their own, then both into the back buffer as HDR10
+void D3D11Backend::DrawHdr10Frame(Target* t) {
+    const Pass* pass = EnsurePass(kHdr10PassKey, kHdr10Hlsl, "vs", "psmain");
+    if (!pass) return;
+    float black[4] = {0, 0, 0, 1};
+    float clear[4] = {0, 0, 0, 0};
+    ctx_->ClearRenderTargetView(out_rtv_[0].Get(), black);
+    ctx_->ClearRenderTargetView(out_rtv_[1].Get(), clear);
+    ID3D11RenderTargetView* frame = out_rtv_[0].Get();
+    ctx_->OMSetRenderTargets(1, &frame, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
     if (t) BlitFrame(*t);
+    ID3D11RenderTargetView* panel = out_rtv_[1].Get();
+    ctx_->OMSetRenderTargets(1, &panel, nullptr);
     RenderUi();
-    constants_held_ = false;
+    SetBlitTarget(bb_rtv_.Get(), bb_w_, bb_h_);
+    ID3D11ShaderResourceView* views[2] = {out_srv_[0].Get(), out_srv_[1].Get()};
+    ctx_->PSSetShaderResources(0, 2, views);
+    float c[4] = {hdr_.paper, hdr_.peak};
+    BindPass(*pass, c, sizeof(c));
+    ctx_->Draw(3, 0);
+    ID3D11ShaderResourceView* none[2] = {};
+    ctx_->PSSetShaderResources(0, 2, none);
 }
 
 void D3D11Backend::ReleaseOldTextures() {
@@ -1897,6 +2011,7 @@ void D3D11Backend::Present(const Surface& front) {
     } else if (g_capture.exchange(false) && CaptureOn()) {
         StartCapture(cap_);
     }
+    hdr_ = hdr_watch_.Update();
     ResizeSwap();
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);

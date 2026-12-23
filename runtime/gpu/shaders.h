@@ -25,7 +25,7 @@ enum : uint8_t {
 
 struct PixelKey {
     uint32_t programmable = 0;
-    // combiners, straight from D3DPIXELSHADERDEF
+    // combiners, D3DPIXELSHADERDEF words as the registers hold them
     uint32_t count = 0, rgb_in[8] = {}, rgb_out[8] = {}, a_in[8] = {}, a_out[8] = {}, final_abcd = 0, final_efg = 0;
     uint32_t tex_modes = 0, dot_mapping = 0, input_texture = 0, compare_mode = 0;
     // fixed function stages: colorop, arg1, arg2, arg0, alphaop, arg1, arg2, arg0, result
@@ -49,6 +49,8 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]);
 std::string VertexProgramHlsl(const std::vector<uint32_t>& program, uint16_t regs, uint64_t decode = 0);
 // the program reads c-37, the viewport offset that carries the XDK's half pixel screen space offset
 bool ReadsViewportOffset(const std::vector<uint32_t>& program);
+// true when the bound vertex program computes a texture coordinate, false when it only copies input registers to them
+bool ProgramMovesTexcoords(const State& s);
 // fixed function vertex state a shader is built for
 struct FixedKey {
     uint32_t light = 0;    // bit 0 lighting, 1 specular, 2 local viewer, 3 normalize, then D3DMCS 2 bits each from bit 8:
@@ -59,10 +61,14 @@ struct FixedKey {
 FixedKey MakeFixedKey(const State& s);
 std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode = 0, const FixedKey& f = {});
 std::string PixelHlsl(const PixelKey& k);
-// a screen quad's vertex or pixel shader: texture coordinates as the quad was drawn, before its far edges were pulled out
+// a screen quad's vertex or pixel shader: texture coordinates as the quad was drawn, before its far edges were pulled
+// out, and no further out than the console's first and last pixel centres across it
 std::string QuadHlsl(std::string s);
 // depth stored reversed (1 at the near clip, 0 at the far one) from DrawConstants::zparams, for a vertex shader
 std::string ReversedDepthHlsl(std::string s);
+// a program that writes screen positions itself: the offset the console's library adds taken back out, so they land
+// where fixed function and c-37 programs do
+std::string UnoffsetHlsl(std::string s);
 // the geometry shader that draws a point as its console pixel
 std::string PointHlsl();
 
@@ -107,11 +113,15 @@ struct DrawConstants {
     float amb[4];        // D3DRS_AMBIENT
     float lt[8][7][4];   // per light: diffuse, specular, ambient, position range, direction falloff, attenuation, cos theta/2 phi/2
     float rtshift[4];    // per kTexTarget stage: host pixels its reads move along x and y, negative up and left
-    float zparams[4];    // ReversedDepthHlsl: a w buffer's scale (0 for a z buffer), its far w, the polygon offset
-    float hud[4];        // pretransformed x scale and offset: 2D drawn for 4:3 keeps its shape on a wider output
+    float zparams[4];    // ReversedDepthHlsl: a w buffer's scale (0 for a z buffer), its far w, the polygon offset, an EQUAL pass's nudge
+    float hud[4] = {1, 0, 1, 0};  // pretransformed x scale and offset (identity unless set): 2D drawn for 4:3 keeps its shape on a wider output
     // stereoscopic 3D, the eye's move along clip x: a perspective vertex by x times its w plus y, a 2D one (w 1, or
     // any with w set) by z; all 0 for a single view
     float stereo[4];
+    // State::attr; a renderer that does not fill it draws with the start values
+    std::array<std::array<float, 4>, 16> attr = UnsetAttributes();
+    // QuadHlsl: a quad's position inputs, least x and y then greatest; all 0 holds no read
+    float quad[4] = {};
 };
 
 }  // namespace gpu
