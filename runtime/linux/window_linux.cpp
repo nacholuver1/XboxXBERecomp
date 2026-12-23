@@ -6,6 +6,10 @@
 
 #include "core/log.h"
 
+namespace input {
+void PublishKeyboard();  // input_linux.cpp
+}
+
 namespace linuxwin {
 
 namespace {
@@ -65,6 +69,7 @@ void Pump(uint32_t timeout_ms) {
         }
         got = SDL_PollEvent(&e);
     }
+    input::PublishKeyboard();
 }
 
 void ClientSize(uint32_t& width, uint32_t& height) {

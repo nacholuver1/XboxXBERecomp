@@ -18,6 +18,7 @@ namespace {
 std::mutex g_lock;
 bool g_sdl = false;
 SDL_Gamepad* g_pad = nullptr;
+bool g_keys[SDL_SCANCODE_COUNT] = {};  // the keyboard as of the window thread's last pump (under g_lock)
 
 // the first connected gamepad, opened again when it was unplugged (called with g_lock held)
 void UpdatePad() {
@@ -32,6 +33,18 @@ void UpdatePad() {
         SDL_free(ids);
     }
 }
+
+}  // namespace
+
+// window thread, right after it pumped events: publish a copy of SDL's keyboard array for the guest threads
+void PublishKeyboard() {
+    int n = 0;
+    const bool* keys = SDL_GetKeyboardState(&n);
+    std::lock_guard lock(g_lock);
+    for (int i = 0; i < SDL_SCANCODE_COUNT; i++) g_keys[i] = keys && i < n && keys[i];
+}
+
+namespace {
 
 bool Key(const bool* keys, SDL_Scancode a, SDL_Scancode b = SDL_SCANCODE_UNKNOWN) {
     return keys && (keys[a] || (b != SDL_SCANCODE_UNKNOWN && keys[b]));
@@ -76,7 +89,14 @@ Pad Poll(int port) {
     if (port != 0) return p;
     p.connected = true;
     if (!g_sdl) return p;
-    const bool* keys = SDL_GetKeyboardState(nullptr);
+    // a copy of the keys the window thread took after its last pump (SDL's own array changes under a pump)
+    bool keys_copy[SDL_SCANCODE_COUNT];
+    const bool* keys = nullptr;
+    {
+        std::lock_guard lock(g_lock);
+        std::copy(std::begin(g_keys), std::end(g_keys), keys_copy);
+        keys = keys_copy;
+    }
     if (Key(keys, SDL_SCANCODE_UP)) p.buttons |= 0x01;
     if (Key(keys, SDL_SCANCODE_DOWN)) p.buttons |= 0x02;
     if (Key(keys, SDL_SCANCODE_LEFT)) p.buttons |= 0x04;
