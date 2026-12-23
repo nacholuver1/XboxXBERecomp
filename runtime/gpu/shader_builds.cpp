@@ -127,7 +127,7 @@ ID3DBlob* ShaderBuilds::Code(uint64_t hash) {
     if (!code) {
         LOGE("%s compile failed: %s", s.profile.c_str(), errors.c_str());
 #ifndef _WIN32
-        if (errors.rfind("no DXC", 0) != 0)  // not the source of every shader a missing DXC fails
+        if (errors.rfind("libdxcompiler.so not found", 0) != 0)  // not the source of every shader a missing DXC fails
 #endif
             LOGE("%s", s.text.c_str());
     }

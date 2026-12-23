@@ -31,10 +31,20 @@ FetchContent_Declare(vulkan_headers GIT_REPOSITORY https://github.com/KhronosGro
     GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(SDL3 vulkan_headers)
 
+# DXC's Linux build, the shader compiler of the Vulkan renderer (runtime/linux/dxc_bridge.cpp opens libdxcompiler.so at
+# run time). The pin, the same release as the Windows zip cmake/XbeRecomp.cmake fetches:
+#   https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2505.1/linux_dxc_2025_07_14.x86_64.tar.gz
+#   12,648,060 bytes, SHA-256 f2213da1fc99dc8778c8823078e16ba97c7f80f86a1d4520ab1adf4b462bc48c
+# Unpack it (tar xzf, after listing it: no absolute or .. paths) into XBE_DXC_ROOT. The build needs include/dxc/dxcapi.h
+# from it; the run finds lib/libdxcompiler.so there (the folder is baked in) unless the environment's XBE_DXC_DIR names
+# another folder holding it.
+set(XBE_DXC_ROOT "$ENV{HOME}/tools/dxc-2025_07_14" CACHE PATH "the unpacked linux_dxc_2025_07_14 release (include/, lib/)")
+
 # Windows only parts of the runtime: the window, Direct3D renderers, XAudio2, SDL input, the Windows app shell.
 # gpu/spirv.cpp and gpu/texturedumper.cpp are Windows only too: runtime/linux/gpu_stubs_linux.cpp stands in for them
 set(XBE_LINUX_EXCLUDE
     "/app/(main|panel|focus_pause|game_code|handover|settings|splash|system_info)\\.cpp$"
+    "/linux/dxc_bridge\\.cpp$"
     "/core/input\\.cpp$"
     "/audio/xaudio2\\.cpp$"
     "/gpu/(d3d11|d3d12|leiasr|movies|spirv|texturedumper|xr)\\.cpp$")
@@ -72,7 +82,16 @@ function(add_xbe_image_linux target xbe)
     target_compile_options(${target}_gen PRIVATE ${XBE_GEN_OPT} -fno-strict-aliasing -ffp-contract=off -nostdinc -nostdinc++ -w)
     target_compile_definitions(${target}_gen PRIVATE NDEBUG X86_GAME_CODE)
 
-    add_executable(${target} ${RUNTIME_SOURCES} ${host_sources} ${XBE_HASH} $<TARGET_OBJECTS:${target}_gen>)
+    # the DXC bridge sees DXC's own Windows types (WinAdapter.h), so it is built apart from the runtime's shims
+    if(NOT EXISTS ${XBE_DXC_ROOT}/include/dxc/dxcapi.h)
+        message(FATAL_ERROR "DXC not found: unpack the pinned linux_dxc release into XBE_DXC_ROOT (${XBE_DXC_ROOT}); see cmake/XbeRecomp-linux.cmake")
+    endif()
+    add_library(${target}_dxc OBJECT ${XBE_SDK_DIR}/runtime/linux/dxc_bridge.cpp)
+    target_include_directories(${target}_dxc PRIVATE ${XBE_DXC_ROOT}/include)
+    target_compile_definitions(${target}_dxc PRIVATE XBE_DXC_DEFAULT_DIR="${XBE_DXC_ROOT}/lib")
+
+    add_executable(${target} ${RUNTIME_SOURCES} ${host_sources} ${XBE_HASH} $<TARGET_OBJECTS:${target}_gen>
+        $<TARGET_OBJECTS:${target}_dxc>)
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${XBE_SDK_DIR}/runtime
         ${XBE_SDK_DIR}/runtime/compat ${XBE_GEN_DIR})
     target_compile_options(${target} PRIVATE -fno-strict-aliasing -include ${XBE_SDK_DIR}/runtime/compat/linux_prelude.h)
