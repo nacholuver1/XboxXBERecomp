@@ -14,12 +14,30 @@ set(XBE_GEN_OPT "-O2" CACHE STRING "optimisation flag for the generated code")
 set(XBE_FILE "" CACHE FILEPATH "the game's default.xbe (read for its SHA-1)")
 set(XBE_SHA1 "" CACHE STRING "SHA-1 of that xbe when the file is not at hand")
 
-# Windows only parts of the runtime: the window, renderers, XAudio2, SDL input, the Windows app shell
+# SDL3 (static, the window and later the input) and the Vulkan headers (the loader is opened at run time), the versions
+# cmake/XbeRecomp.cmake pins
+include(FetchContent)
+set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+set(SDL_STATIC ON CACHE BOOL "" FORCE)
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+set(SDL_RENDER OFF CACHE BOOL "" FORCE)
+set(SDL_GPU OFF CACHE BOOL "" FORCE)
+set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
+set(SDL_ASSERTIONS release CACHE STRING "" FORCE)
+FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL.git GIT_TAG release-3.4.16 GIT_SHALLOW TRUE)
+FetchContent_Declare(vulkan_headers GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git GIT_TAG v1.4.304
+    GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(SDL3 vulkan_headers)
+
+# Windows only parts of the runtime: the window, Direct3D renderers, XAudio2, SDL input, the Windows app shell.
+# gpu/spirv.cpp and gpu/texturedumper.cpp are Windows only too: runtime/linux/gpu_stubs_linux.cpp stands in for them
 set(XBE_LINUX_EXCLUDE
     "/app/(main|panel|focus_pause|game_code|handover|settings|splash|system_info)\\.cpp$"
     "/core/input\\.cpp$"
     "/audio/xaudio2\\.cpp$"
-    "/gpu/(backend_common|d3d11|d3d12|leiasr|movies|shader_builds|spirv|texturedumper|vulkan|vulkan_api|xr)\\.cpp$")
+    "/gpu/(d3d11|d3d12|leiasr|movies|spirv|texturedumper|xr)\\.cpp$")
 
 # add_xbe_image_linux(<target> <xbe name> <host sources...>): the runtime, the image's generated code and the host
 # sources the game gives (its hooks and its GameInfo)
@@ -58,5 +76,5 @@ function(add_xbe_image_linux target xbe)
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${XBE_SDK_DIR}/runtime
         ${XBE_SDK_DIR}/runtime/compat ${XBE_GEN_DIR})
     target_compile_options(${target} PRIVATE -fno-strict-aliasing -include ${XBE_SDK_DIR}/runtime/compat/linux_prelude.h)
-    target_link_libraries(${target} PRIVATE pthread dl)
+    target_link_libraries(${target} PRIVATE pthread dl Vulkan::Headers SDL3::SDL3-static)
 endfunction()

@@ -1,0 +1,95 @@
+// Linux milestone M1: the SDL3 window for the Vulkan renderer (see window_linux.h).
+#include "linux/window_linux.h"
+
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+
+#include "core/log.h"
+
+namespace linuxwin {
+
+namespace {
+SDL_Window* g_window = nullptr;
+std::atomic<uint32_t> g_w{0}, g_h{0};
+
+void StoreSize() {
+    int w = 0, h = 0;
+    if (g_window && SDL_GetWindowSizeInPixels(g_window, &w, &h)) {
+        g_w = uint32_t(w);
+        g_h = uint32_t(h);
+    }
+}
+}  // namespace
+
+bool Open(uint32_t width, uint32_t height, const char* title) {
+    // SDL_VIDEO_DRIVER chooses between Wayland and X11; without it SDL tries Wayland first
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        LOGE("window: SDL_Init failed: %s", SDL_GetError());
+        return false;
+    }
+    g_window = SDL_CreateWindow(title, int(width), int(height), SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+    if (!g_window) {
+        LOGE("window: SDL_CreateWindow failed: %s", SDL_GetError());
+        SDL_Quit();
+        return false;
+    }
+    StoreSize();
+    LOGR("window: SDL %d.%d.%d, video driver %s, %ux%u pixels", SDL_MAJOR_VERSION, SDL_MINOR_VERSION, SDL_MICRO_VERSION,
+         SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?", g_w.load(), g_h.load());
+    return true;
+}
+
+void Close() {
+    if (g_window) SDL_DestroyWindow(g_window);
+    g_window = nullptr;
+    SDL_Quit();
+}
+
+void* Handle() { return g_window; }
+
+void Pump(uint32_t timeout_ms) {
+    SDL_Event e;
+    bool got = SDL_WaitEventTimeout(&e, int32_t(timeout_ms));
+    while (got) {
+        switch (e.type) {
+            case SDL_EVENT_QUIT:
+            case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                LOGR("window: close requested");
+                g_quit = true;
+                break;
+            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            case SDL_EVENT_WINDOW_RESIZED:
+                StoreSize();
+                break;
+            default: break;
+        }
+        got = SDL_PollEvent(&e);
+    }
+}
+
+void ClientSize(uint32_t& width, uint32_t& height) {
+    width = g_w;
+    height = g_h;
+}
+
+std::vector<const char*> InstanceExtensions() {
+    Uint32 n = 0;
+    const char* const* names = SDL_Vulkan_GetInstanceExtensions(&n);
+    if (!names) {
+        LOGE("window: SDL_Vulkan_GetInstanceExtensions failed: %s", SDL_GetError());
+        return {};
+    }
+    return std::vector<const char*>(names, names + n);
+}
+
+bool CreateSurface(void* instance, uint64_t& surface) {
+    VkSurfaceKHR s = nullptr;
+    if (!g_window || !SDL_Vulkan_CreateSurface(g_window, reinterpret_cast<VkInstance>(instance), nullptr, &s)) {
+        LOGE("window: SDL_Vulkan_CreateSurface failed: %s", SDL_GetError());
+        return false;
+    }
+    surface = reinterpret_cast<uint64_t>(s);
+    return true;
+}
+
+}  // namespace linuxwin

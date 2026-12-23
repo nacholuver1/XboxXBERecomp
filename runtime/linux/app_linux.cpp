@@ -11,6 +11,7 @@
 #include "app/app.h"
 #include "core/log.h"
 #include "kernel/kernel.h"
+#include "linux/window_linux.h"
 
 namespace dispatch {
 bool Load(const std::filesystem::path& dll);
@@ -54,7 +55,7 @@ int Instance() {
     }();
     return n;
 }
-void* Window() { return nullptr; }
+void* Window() { return linuxwin::Handle(); }
 
 bool OpenSplash() { return false; }
 void SplashFirstFrame() {}
@@ -100,7 +101,8 @@ void WaitForFocus() {}
 bool PrepareGameCode(const GameFiles&) { return dispatch::Load({}); }
 
 void LogSystem() {
-    LOGR("System: Linux x86-64, %u cores, headless (null renderer, null audio)", std::thread::hardware_concurrency());
+    LOGR("System: Linux x86-64, %u cores, %s renderer, null audio", std::thread::hardware_concurrency(),
+         linuxwin::g_use_vulkan ? "Vulkan" : "null (headless)");
 }
 
 }  // namespace app

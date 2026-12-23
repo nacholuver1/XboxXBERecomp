@@ -9,6 +9,7 @@
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/xr.h"
+#include "linux/window_linux.h"
 
 namespace gpu {
 
@@ -54,11 +55,15 @@ private:
 
 }  // namespace
 
-app::Renderer Renderer(app::Renderer setting) { return setting; }
-std::unique_ptr<Backend> CreateRenderer(app::Renderer) { return std::make_unique<NullBackend>(); }
+// Linux has the Vulkan renderer and the null one: the settings' renderer is always Vulkan (a lost device restarts that),
+// and --renderer null|vulkan (linuxwin::g_use_vulkan) picks what draws
+app::Renderer Renderer(app::Renderer) { return app::Renderer::Vulkan; }
+std::unique_ptr<Backend> CreateRenderer(app::Renderer) {
+    if (linuxwin::g_use_vulkan) return CreateVulkanBackend();
+    return std::make_unique<NullBackend>();
+}
 std::unique_ptr<Backend> CreateBackend() { return std::make_unique<NullBackend>(); }
 bool D3D12Supported() { return false; }
-bool VulkanSupported() { return false; }
 
 }  // namespace gpu
 

@@ -1,5 +1,6 @@
-// Linux milestone M0: the entry point. <exe> <game path> [--seconds N]: finds the game (a disc image or a folder),
-// boots the guest and keeps the process alive; the guest's threads do the rest.
+// Linux: the entry point. <exe> <game path> [--seconds N] [--renderer null|vulkan]: finds the game (a disc image or a
+// folder), boots the guest and keeps the main thread for the window's events (Vulkan) or just the clock (null).
+// A SIGINT, SIGTERM or a closed window ends the run through the same clean exit as --seconds.
 #include <unistd.h>
 
 #include <chrono>
@@ -14,14 +15,29 @@
 #include "core/log.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
+#include "linux/window_linux.h"
+
+namespace {
+volatile std::sig_atomic_t g_signal = 0;
+void OnSignal(int) { g_signal = 1; }
+}  // namespace
 
 int main(int argc, char** argv) {
     int seconds = 0;
+    const char* renderer = std::getenv("XBE_RENDERER");
     for (int i = 1; i < argc; i++) {
         if (!std::strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--renderer") && i + 1 < argc) renderer = argv[++i];
         else if (argv[i][0] != '-') app::Get().game_path = argv[i];
     }
+    if (renderer && std::strcmp(renderer, "null") && std::strcmp(renderer, "vulkan")) {
+        std::fprintf(stderr, "--renderer takes null or vulkan, not '%s'\n", renderer);
+        return 2;
+    }
+    linuxwin::g_use_vulkan = renderer && !std::strcmp(renderer, "vulkan");
     std::signal(SIGPIPE, SIG_IGN);
+    std::signal(SIGINT, OnSignal);
+    std::signal(SIGTERM, OnSignal);
     std::string log = app::kGame.log;
     if (app::Instance() > 1) log += "-" + std::to_string(app::Instance());
     logx::Init((app::ExeDir() / "logs").string(), log, false);
@@ -29,6 +45,12 @@ int main(int argc, char** argv) {
     if (app::kGame.init) app::kGame.init();
     app::LogSystem();
 
+    // the window comes before the guest boots: the renderer makes its surface when the title creates its device
+    if (linuxwin::g_use_vulkan && !linuxwin::Open(1280, 720, "Crimson Skies")) {
+        LOGE("The window could not be opened");
+        logx::Flush();
+        return 1;
+    }
     app::GameFiles game;
     if (!app::FindGame(game)) return 1;
     if (!app::PrepareGameCode(game)) return 1;
@@ -40,12 +62,16 @@ int main(int argc, char** argv) {
         logx::Flush();
         return 1;
     }
-    // the guest threads run it; this one only waits out the time (no window to pump)
-    if (seconds > 0) {
-        std::this_thread::sleep_for(std::chrono::seconds(seconds));
-        LOGR("headless run of %d s over", seconds);
-        logx::Flush();
-        kernel::Shutdown(0);
+    // the guest threads run it; this thread handles the window's events until the time is up or a quit comes
+    auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    while (!g_signal && !linuxwin::g_quit) {
+        if (seconds > 0 && std::chrono::steady_clock::now() >= end) break;
+        if (linuxwin::g_use_vulkan) linuxwin::Pump(50);
+        else std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    for (;;) pause();
+    if (g_signal || linuxwin::g_quit) LOGR("quit requested (%s)", g_signal ? "signal" : "window");
+    else LOGR("headless run of %d s over", seconds);
+    logx::Flush();
+    kernel::Shutdown(0);
+    return 0;
 }
