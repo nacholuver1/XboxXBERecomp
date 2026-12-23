@@ -293,3 +293,9 @@ EFFET JURIDIQUE. Le présent contrat décrit certains droits juridiques.
 Vous pourriez avoir d’autres droits prévus par les lois de votre pays.
 Le présent contrat ne modifie pas les droits que vous confèrent les lois
 de votre pays si celles-ci ne le permettent pas.
+
+falk/crimson-skies-hrr-nx (https://github.com/falk/crimson-skies-hrr-nx), MIT License, "Copyright (c) 2026 nacholuver1"
+
+The Linux headless build adapts its harness (runtime/compat/winsock2.h, ws2tcpip.h, dxgiformat.h, windows.h; runtime/linux/null_backend.cpp,
+null_audio.cpp, app_linux.cpp; the POSIX memory, thread and disc code in runtime/kernel/) onto this SDK's sources. The MIT permission
+notice above applies.
