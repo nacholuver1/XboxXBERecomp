@@ -240,6 +240,55 @@ bool LoadRecipe(const fs::path& dir, Recipe& r, std::string& why) {
 }
 
 // $RECIPE and $GEN replaced in one pass: the inserted paths are literal text, never searched again
+// ---- the system ------------------------------------------------------------------------------------------------
+
+struct OsInfo {
+    std::string id, like, version, name;
+};
+
+OsInfo ReadOsInfo() {
+    std::string text;
+    if (!ReadFile("/etc/os-release", text)) ReadFile("/usr/lib/os-release", text);
+    OsInfo os;
+    std::stringstream ss(text);
+    for (std::string line; std::getline(ss, line);) {
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+        if (v.size() >= 2 && (v.front() == '"' || v.front() == '\'') && v.back() == v.front()) v = v.substr(1, v.size() - 2);
+        if (k == "ID") os.id = v;
+        else if (k == "ID_LIKE") os.like = v;
+        else if (k == "VERSION_ID") os.version = v;
+        else if (k == "PRETTY_NAME") os.name = v;
+    }
+    return os;
+}
+
+// what to install for a compiler that can build the game, in one line, for this system
+std::string InstallHint() {
+    OsInfo os = ReadOsInfo();
+    auto like = [&](const char* what) { return os.id == what || (" " + os.like + " ").find(std::string(" ") + what + " ") != std::string::npos; };
+    if (os.id == "steamos")
+        return "SteamOS (Steam Deck) is not supported by the Linux version yet: use the Windows version through Proton.";
+    if (os.id == "ubuntu" && os.version == "22.04")
+        return "Ubuntu 22.04's own packages are too old: install clang 18 from https://apt.llvm.org, and run "
+               "sudo apt install build-essential";
+    if (os.id == "debian" && os.version == "12") return "Run: sudo apt install clang-16 build-essential";
+    if (like("debian") || like("ubuntu"))
+        return "Run: sudo apt install clang build-essential (clang must be version 16 or newer; if clang --version "
+               "shows an older one, also run: sudo apt install clang-16)";
+    if (like("fedora")) return "Run: sudo dnf install clang gcc-c++";
+    if (like("arch")) return "Run: sudo pacman -S clang base-devel";
+    return "Install clang 16 or newer and your system's C++ development package.";
+}
+
+// the system and compiler lines at the top of a log a player sends
+std::string SystemLines(const std::string& compiler, const fs::path& cxx) {
+    OsInfo os = ReadOsInfo();
+    return "== system " + (os.name.empty() ? std::string("unknown") : os.name) + "\n== compiler " + compiler + " (" +
+           cxx.string() + ")\n";
+}
+
 std::string Expand(const std::string& s, const Recipe& r, const fs::path& gen) {
     std::string out;
     for (size_t i = 0; i < s.size();) {
@@ -315,7 +364,7 @@ fs::path OnPath(const std::string& name) {
     return {};
 }
 
-// $CXX, else clang++ (then clang++-20 .. 16) on PATH. Returns the path and its first version line; Fail()s with the
+// $CXX, else clang++ (then clang++-23 .. 16) on PATH. Returns the path and its first version line; Fail()s with the
 // advice for the player when there is none usable. `required` false: a missing compiler returns empty instead.
 fs::path FindCompiler(std::string& version_line, const fs::path& tmp, bool required) {
     std::vector<std::string> names;
@@ -323,7 +372,7 @@ fs::path FindCompiler(std::string& version_line, const fs::path& tmp, bool requi
     if (cxx && *cxx) names.push_back(cxx);
     else {
         names.push_back("clang++");
-        for (int v = 20; v >= 16; v--) names.push_back("clang++-" + std::to_string(v));
+        for (int v = 23; v >= 16; v--) names.push_back("clang++-" + std::to_string(v));
     }
     std::string problem;
     for (auto& n : names) {
@@ -344,11 +393,9 @@ fs::path FindCompiler(std::string& version_line, const fs::path& tmp, bool requi
         return p;
     }
     if (!required) return {};
-    Fail(problem.empty() ? "clang not found: install clang 16 or newer, e.g. sudo apt install clang lld (or set CXX to "
-                           "a clang++), then try again. The game's code is built on this computer from your own game "
-                           "files, once."
-                         : "clang not found: " + problem + ". Install clang 16 or newer, e.g. sudo apt install clang lld, "
-                           "or set CXX to it, then try again.");
+    if (problem.empty()) problem = "no clang 16 or newer was found";
+    Fail("clang is needed to build the game's code (" + problem + "). " + InstallHint() +
+         "\nThen start again (or set CXX to a clang++). The code is built on this computer from your own game files, once.");
 }
 
 int Cores() {
@@ -482,9 +529,47 @@ struct Job {
     fs::path src, obj;
 };
 
+// a quick compile and link of an empty program with the build's own flags, so a missing linker or C/C++
+// development file is reported before the long compile, not after it
+void TrialBuild(const Recipe& r, const fs::path& cxx, const fs::path& code, const std::string& compiler) {
+    fs::path src = code / "trial.cpp", obj = code / "trial.o", out = code / "trial.bin", log = code / "trial.log";
+    std::error_code ec;
+    auto cleanup = [&] {
+        for (auto& p : {src, obj, out}) fs::remove(p, ec);
+    };
+    {
+        std::ofstream o(src);
+        o << "int main() { return 0; }\n";
+        if (!o) Fail("cannot write " + src.string());
+    }
+    int fd = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) Fail("cannot write " + log.string());
+    g_log = log;  // a failure here names this log, not an older build.log
+    std::string system = SystemLines(compiler, cxx);
+    if (write(fd, system.data(), system.size()) < 0) {}
+    std::vector<std::string> compile = {cxx.string()};
+    for (auto& f : r.cflags) compile.push_back(Expand(f, r, code));
+    compile.insert(compile.end(), {"-c", src.string(), "-o", obj.string()});
+    std::vector<std::string> link = {cxx.string()};
+    for (auto& f : r.lflags) link.push_back(Expand(f, r, code));
+    link.push_back(obj.string());
+    for (auto& l : r.syslibs) link.push_back(l);
+    link.insert(link.end(), {"-o", out.string()});
+    bool ok = true;
+    for (auto* av : {&compile, &link}) {
+        pid_t pid = ok ? Start(*av, fd, {}, false) : -1;
+        ok = ok && pid > 0 && Wait(pid) == 0;
+    }
+    close(fd);
+    cleanup();
+    if (!ok) Fail("the compiler cannot build a test program. " + InstallHint() + "\n" + LogTail(log, 800));
+    fs::remove(log, ec);
+    g_log = code / "build.log";
+}
+
 void Build(const Recipe& r, const fs::path& bindir, const fs::path& cxx, const std::vector<uint8_t>& xbe,
            const std::string& xbe_sha1, bool retail, const fs::path& code, const std::string& stamp_text,
-           const fs::path& exe) {
+           const fs::path& exe, const std::string& compiler) {
     std::error_code ec;
     fs::path gen = code / "gen";
     fs::path recomp = bindir / "xbe_recomp";
@@ -493,6 +578,11 @@ void Build(const Recipe& r, const fs::path& bindir, const fs::path& cxx, const s
 
     int log_fd = open(g_log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (log_fd < 0) Fail("cannot write " + g_log.string());
+
+    std::string system = SystemLines(compiler, cxx);
+    if (write(log_fd, system.data(), system.size()) < 0) {}
+    if (compiler.find("clang version 19.") == std::string::npos)
+        std::fprintf(stderr, "note: only clang 19 has been tested; this is: %s\n", compiler.c_str());
 
     // 1. the translation
     Progress(0.02, "Translating the game code");
@@ -952,6 +1042,7 @@ int main(int argc, char** argv) {
         struct statvfs vfs;
         if (statvfs(code.c_str(), &vfs) == 0 && uint64_t(vfs.f_bavail) * vfs.f_frsize < kNeedBytes)
             Fail("not enough free space in " + code.string() + " (about 700 MB are needed while the game's code is built)");
+        TrialBuild(r, cxx, code, compiler_line);
     }
     if (current && !need_dxc) Progress(1.0, "Already built");
     if (need_dxc) {  // first: it is small, and a missing curl should show before the long compile
@@ -964,7 +1055,7 @@ int main(int argc, char** argv) {
         g_hi = 1.0;
         fs::remove(stamp, ec);  // from here on no stamp until the build is whole
         Progress(0.0, "Building the game's code from your game files (first start, a few minutes)");
-        Build(r, bindir, cxx, xbe, sha, retail, code, want, exe);
+        Build(r, bindir, cxx, xbe, sha, retail, code, want, exe, compiler_line);
     }
     if (lock >= 0) close(lock);
     if (build_only) return 0;
