@@ -61,7 +61,9 @@ static std::string NoUserName(std::string text) {
         const size_t blen = strlen(base);
         for (size_t at = 0; (at = text.find(base, at)) != std::string::npos;) {
             at += blen;
-            if (at - blen > 0 && !strchr(" \t\"'=,(:;[", text[at - blen - 1])) continue;
+            if (at - blen > 0 && !strchr(" \t\"'=,(:;[", text[at - blen - 1]) &&
+                !(at - blen >= 6 && text.compare(at - blen - 6, 6, "<user>") == 0))  // a name that swallowed its trailing space
+                continue;
             // the name runs to the next '/' (spaces and quotes belong to it: O'Neil, Jo Smith); with no '/', to the end of
             // the text, less closing quotes or brackets
             size_t name = at, end = text.find('/', name);
