@@ -31,6 +31,23 @@ FetchContent_Declare(vulkan_headers GIT_REPOSITORY https://github.com/KhronosGro
     GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(SDL3 vulkan_headers)
 
+# The recompiler (tools/recomp), the same sources the Windows build compiles: opt in with -DXBE_BUILD_RECOMP=ON. Zydis and
+# toml++ are the versions cmake/XbeRecomp.cmake pins; -DFETCHCONTENT_SOURCE_DIR_ZYDIS=<dir> and
+# -DFETCHCONTENT_SOURCE_DIR_TOMLPLUSPLUS=<dir> use an existing copy instead of fetching them.
+option(XBE_BUILD_RECOMP "build xbe_recomp, the x86 to C++ recompiler" OFF)
+if(XBE_BUILD_RECOMP)
+    set(ZYDIS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+    set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(ZYDIS_BUILD_DOXYGEN OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(zydis GIT_REPOSITORY https://github.com/zyantific/zydis.git GIT_TAG v4.1.1 GIT_SHALLOW TRUE)
+    FetchContent_Declare(tomlplusplus GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git GIT_TAG v3.4.0 GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(zydis tomlplusplus)
+    file(GLOB XBE_RECOMP_SOURCES CONFIGURE_DEPENDS ${XBE_SDK_DIR}/tools/recomp/*.cpp)
+    add_executable(xbe_recomp ${XBE_RECOMP_SOURCES})
+    target_include_directories(xbe_recomp PRIVATE ${XBE_SDK_DIR}/runtime ${XBE_SDK_DIR}/tools/recomp)
+    target_link_libraries(xbe_recomp PRIVATE Zydis tomlplusplus::tomlplusplus)
+endif()
+
 # DXC's Linux build, the shader compiler of the Vulkan renderer (runtime/linux/dxc_bridge.cpp opens libdxcompiler.so at
 # run time). The pin, the same release as the Windows zip cmake/XbeRecomp.cmake fetches:
 #   https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2505.1/linux_dxc_2025_07_14.x86_64.tar.gz
