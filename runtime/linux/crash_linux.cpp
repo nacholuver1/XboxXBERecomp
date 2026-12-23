@@ -152,7 +152,16 @@ void Install(const char* log_dir) {
     InstallThreadStack();
     void* warm[4];
     backtrace(warm, 4);
+#ifdef __APPLE__
+    if (pipe(g_pipe) != 0) g_pipe[0] = g_pipe[1] = -1;
+    for (int fd : g_pipe) {
+        if (fd < 0) continue;
+        fcntl(fd, F_SETFL, O_NONBLOCK);
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+#else
     if (pipe2(g_pipe, O_NONBLOCK | O_CLOEXEC) != 0) g_pipe[0] = g_pipe[1] = -1;
+#endif
     // a folder name too long for the buffer: no file output rather than a cut-off name opened with O_TRUNC
     int written = snprintf(g_crash_path, sizeof g_crash_path, "%s/crash.txt", log_dir);
     if (written < 0 || size_t(written) >= sizeof g_crash_path) g_crash_path[0] = 0;

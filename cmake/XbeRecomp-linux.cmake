@@ -116,6 +116,9 @@ function(add_xbe_image_linux target xbe)
     add_library(${target}_host OBJECT ${RUNTIME_SOURCES} ${host_sources})
     target_include_directories(${target}_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${XBE_SDK_DIR}/runtime
         ${XBE_SDK_DIR}/runtime/compat ${XBE_GEN_DIR})
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+        target_include_directories(${target}_host PRIVATE ${XBE_SDK_DIR}/runtime/compat/neon)
+    endif()
     target_compile_options(${target}_host PRIVATE -fno-strict-aliasing
         -include ${XBE_SDK_DIR}/runtime/compat/linux_prelude.h)
     target_link_libraries(${target}_host PRIVATE Vulkan::Headers SDL3::SDL3-static)

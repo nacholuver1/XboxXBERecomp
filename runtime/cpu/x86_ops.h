@@ -23,7 +23,16 @@ typedef double __attribute__((aligned(1), may_alias)) x86_f64u;
 
 // The recompiled code is built on the player's PC into a DLL beside the executable (app/game_code.cpp). The executable
 // exports the runtime and its overrides, which the DLL imports; a function with no override links to its body.
-#ifndef _WIN32
+#ifdef __APPLE__
+// macOS: Mach-O has no alias attribute, so a weak function that jumps to the body stands for the /alternatename. Calls
+// must go through the symbol (never be inlined from this file's weak copy), which weak linkage guarantees.
+#define X86_HOST_API
+#define X86_HOST_EXPORT
+#define X86_WEAK_FUNC(name, impl) \
+    extern "C" __attribute__((weak, noinline)) void name(X86Context& __restrict ctx, uint8_t* base) { \
+        __attribute__((musttail)) return impl(ctx, base); \
+    }
+#elif !defined(_WIN32)
 // Linux: the recompiled code links into the executable, a weak alias stands where the Windows build has an
 // /alternatename, so a hook's strong definition replaces the recompiled function
 #define X86_HOST_API

@@ -10,6 +10,12 @@
 
 #include <dxc/dxcapi.h>
 
+#ifdef __APPLE__
+#define XBE_DXC_LIB "libdxcompiler.dylib"
+#else
+#define XBE_DXC_LIB "libdxcompiler.so"
+#endif
+
 namespace dxcbridge {
 
 namespace {
@@ -23,11 +29,11 @@ const Loaded& Load() {
     static const Loaded loaded = [] {
         Loaded l;
         std::vector<std::string> tries;
-        if (const char* dir = std::getenv("XBE_DXC_DIR"); dir && *dir) tries.push_back(std::string(dir) + "/libdxcompiler.so");
+        if (const char* dir = std::getenv("XBE_DXC_DIR"); dir && *dir) tries.push_back(std::string(dir) + "/" XBE_DXC_LIB);
 #ifdef XBE_DXC_DEFAULT_DIR
-        tries.push_back(std::string(XBE_DXC_DEFAULT_DIR) + "/libdxcompiler.so");
+        tries.push_back(std::string(XBE_DXC_DEFAULT_DIR) + "/" XBE_DXC_LIB);
 #endif
-        tries.push_back("libdxcompiler.so");
+        tries.push_back(XBE_DXC_LIB);
         std::string failures;
         for (const std::string& path : tries) {
             void* lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -44,7 +50,7 @@ const Loaded& Load() {
             failures += path + ": no DxcCreateInstance; ";
             dlclose(lib);
         }
-        l.info = "libdxcompiler.so not found (" + failures + "set XBE_DXC_DIR to the folder holding it)";
+        l.info = XBE_DXC_LIB " not found (" + failures + "set XBE_DXC_DIR to the folder holding it)";
         return l;
     }();
     return loaded;

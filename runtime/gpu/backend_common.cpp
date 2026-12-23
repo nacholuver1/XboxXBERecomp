@@ -354,6 +354,44 @@ void main(point VOut v[1], inout TriangleStream<VOut> strip) {
 )";
 }
 
+// The same quads as PointHlsl's and SpriteHlsl's without a geometry shader: the vertex shader runs for each corner of
+// each point, the point's vertex read once per instance and the corner from the vertex number.
+std::string PointQuadHlsl(std::string s, bool sprite) {
+    const char* entry = "VOut main(";
+    size_t at = s.find(entry);
+    size_t args = at == std::string::npos ? at : at + std::strlen(entry);
+    size_t end = at == std::string::npos ? at : s.find(") {", args);
+    if (end == std::string::npos) {
+        LOGE("gpu: a vertex shader no longer fits PointQuadHlsl");
+        return s;
+    }
+    const std::string in = s.substr(args, end - args);  // "VIn i", or nothing
+    const std::string name = in.empty() ? "" : in.substr(in.rfind(' ') + 1);
+    s.replace(at, std::strlen(entry), "VOut pointmain(");
+    s += "\nVOut main(" + in + (in.empty() ? "" : ", ") + "uint corner_id : SV_VertexID) {\n    VOut o = pointmain(" +
+         name + ");\n    int k = int(corner_id);\n";
+    if (sprite) {
+        s += R"(    float2 half_size = o.tc3.x * o.pos.w / surf.xy;
+    float2 corner = float2(k & 1, k >> 1);
+    o.pos.x += (corner.x * 2 - 1) * half_size.x;
+    o.pos.y -= (corner.y * 2 - 1) * half_size.y;
+    o.tc0 = float4(corner, 0, 1);
+    o.tc3 = o.tc0;
+    return o;
+}
+)";
+    } else {
+        s += R"(    float2 half_pixel = o.pos.w / surf.xy;
+    float2 back = (0.5 - 1e-3) * 2 * half_pixel / surf.w;
+    o.pos.x += (k & 1) ? half_pixel.x : -half_pixel.x - back.x;
+    o.pos.y += (k & 2) ? -half_pixel.y : half_pixel.y + back.y;
+    return o;
+}
+)";
+    }
+    return s;
+}
+
 TexKind TextureKind(const TextureDesc& d) {
     if (d.cube) return kTexCube;
     if (d.depth > 1) return kTex3D;

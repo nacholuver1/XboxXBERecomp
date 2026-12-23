@@ -4,6 +4,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "core/log.h"
@@ -18,6 +19,13 @@
 #include <unistd.h>
 
 #include <cerrno>
+#ifdef __APPLE__
+#include <fcntl.h>
+
+#include <cstdio>
+// no NOREPLACE on macOS: without MAP_FIXED the address is only a hint, any base will do
+#define MAP_FIXED_NOREPLACE 0
+#endif
 #endif
 
 namespace mem {
@@ -34,6 +42,18 @@ static bool InPhysical(uint32_t va) {
 }
 
 #ifndef _WIN32
+#ifdef __APPLE__
+// macOS has no memfd: a shared memory object whose name is gone as soon as it is open
+static int memfd_create(const char*, unsigned) {
+    char name[32];  // PSHMNAMLEN is 31
+    std::snprintf(name, sizeof(name), "/xbe-ram-%d", int(getpid()));
+    shm_unlink(name);
+    int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd >= 0) shm_unlink(name);
+    return fd;
+}
+#endif
+
 bool Init() {
     const uint64_t size = 1ull << 32;
     int fd = memfd_create("xbe-guest-ram", 0);
@@ -116,6 +136,9 @@ static int ClassifyRange(uint64_t first, uint64_t end) {
     }
     return 2;
 }
+
+// the host's page (16 KB on Apple Silicon) can hold several guest pages
+static const uint64_t g_host_page = std::max<uint64_t>(uint64_t(sysconf(_SC_PAGESIZE)), kPage);
 #endif
 
 bool Commit(uint32_t va, uint32_t size) {
@@ -137,7 +160,10 @@ bool Commit(uint32_t va, uint32_t size) {
 #ifdef _WIN32
     if (!VirtualAlloc(g_base + first, size_t(end - first), MEM_COMMIT, PAGE_READWRITE)) {
 #else
-    if (mprotect(g_base + first, size_t(end - first), PROT_READ | PROT_WRITE) != 0) {
+    // host pages around the range open whole: a guest page beside it that is not committed reads as zero, not a fault
+    const uint64_t host_first = first & ~(g_host_page - 1);
+    const uint64_t host_end = (end + g_host_page - 1) & ~(g_host_page - 1);
+    if (mprotect(g_base + host_first, size_t(host_end - host_first), PROT_READ | PROT_WRITE) != 0) {
 #endif
         LOGE("memory: commit %08X+%X failed", first, uint32_t(end - first));
         return false;
@@ -159,12 +185,30 @@ void Decommit(uint32_t va, uint32_t size) {
         if (cls == 0) LOGE("memory: decommit %08X+%X is outside the guest space or crosses a physical window", first, size);
         return;
     }
-    // decommitted pages read as zero when committed again, as on Windows; on failure the pages stay as they were and
-    // the commit map is left alone, so it still matches the host
-    if (mmap(g_base + first, size_t(end - first), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) ==
-        MAP_FAILED) {
-        LOGE("memory: decommit %08X+%X failed (errno %d)", first, uint32_t(end - first), errno);
-        return;
+    // decommitted pages read as zero when committed again, as on Windows; the commit map follows each range as it goes, so
+    // it matches the host on a failure too. Whole host pages go back; one shared with a guest page that stays committed
+    // only has this range's part zeroed
+    for (uint64_t at = first & ~(g_host_page - 1); at < end;) {
+        auto shared = [&](uint64_t host) {
+            for (uint64_t p = host; p < host + g_host_page; p += kPage)
+                if ((p < first || p >= end) && g_committed[size_t(p >> 12)]) return true;
+            return false;
+        };
+        if (shared(at)) {
+            for (uint64_t p = std::max<uint64_t>(at, first); p < std::min<uint64_t>(at + g_host_page, end); p += kPage)
+                if (std::exchange(g_committed[size_t(p >> 12)], uint8_t(0))) std::memset(g_base + p, 0, kPage);
+            at += g_host_page;
+            continue;
+        }
+        uint64_t to = at + g_host_page;
+        while (to < end && !shared(to)) to += g_host_page;
+        if (mmap(g_base + at, size_t(to - at), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) ==
+            MAP_FAILED) {
+            LOGE("memory: decommit %08X+%X failed (errno %d)", first, uint32_t(end - first), errno);
+            return;
+        }
+        for (uint64_t p = std::max<uint64_t>(at, first); p < std::min(to, end); p += kPage) g_committed[size_t(p >> 12)] = 0;
+        at = to;
     }
 #endif
     for (uint64_t p = first; p < end; p += kPage) g_committed[size_t(p >> 12)] = 0;

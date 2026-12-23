@@ -17,6 +17,8 @@ namespace linuxpaths {
 // the folder name under the XDG folders
 constexpr const char* kFolder = "CrimsonSkies";
 
+// this program's own file, links resolved; empty when the system does not say
+std::filesystem::path SelfExe();
 // true when the folders are not the XDG ones (RECOMPLAUNCHER_DATA, portable.txt or <install>/data)
 bool Overridden();
 // settings files (read first, written by the settings code once Linux has any)

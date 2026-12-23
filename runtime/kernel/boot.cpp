@@ -19,6 +19,14 @@
 #include <windows.h>
 #endif
 #include "xbe/xbe.h"
+#ifdef __APPLE__
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cerrno>
+
+#include "linux/paths_linux.h"
+#endif
 #ifndef _WIN32
 namespace gpu::texturedumper {
 void DrainPngWrites();  // linux/gpu_stubs_linux.cpp
@@ -219,12 +227,37 @@ const char* ImageExe(std::string xbe_path) {
 // no handover and no relaunch into a second executable on Linux yet
 std::wstring HandoverEvent(unsigned long process) { return L"Handover-" + std::to_wstring(process); }
 
+#ifdef __APPLE__
+std::vector<std::string> g_arguments;
+
+// the game's own reboot (menus <-> levels): this process becomes a fresh run of the same program, which finds launch.bin
+void Relaunch(const char* exe) {
+    LOGR("relaunch: into %s", exe);
+    ::gpu::texturedumper::DrainPngWrites();
+    xnet::CloseSockets();
+    std::string self = linuxpaths::SelfExe().string();
+    std::vector<std::string> args = g_arguments;
+    if (args.empty()) args.push_back(self);
+    if (std::find(args.begin(), args.end(), "--relaunched") == args.end()) args.push_back("--relaunched");
+    std::vector<char*> argv;
+    for (std::string& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    logx::Flush();
+    // descriptors the libraries left open (devices, the disc image) do not pile up over the reboots
+    for (int fd = 3; fd < 1024; fd++) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    execv(self.c_str(), argv.data());
+    LOGE("relaunch: %s", std::strerror(errno));
+    logx::Flush();
+    std::_Exit(1);
+}
+#else
 void Relaunch(const char* exe) {
     LOGE("relaunch into %s is not supported on Linux yet", exe);
     ::gpu::texturedumper::DrainPngWrites();
     logx::Flush();
     std::_Exit(0);
 }
+#endif
 #else
 std::wstring HandoverEvent(unsigned long process) {
     return L"Local\\" + std::wstring(app::kGame.name) + L"Handover-" + std::to_wstring(process);
