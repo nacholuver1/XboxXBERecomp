@@ -236,9 +236,6 @@ public:
                 return false;
             }
             weaver_->setOutputFormat(DXGI_FORMAT_B8G8R8A8_UNORM);
-            // the views are gamma encoded bytes: woven in linear light, as Leia's samples do, the weaver's crosstalk
-            // correction takes away the other eye's light in the amount it leaks, and bright edges ghost less
-            Guard([&] { weaver_->setShaderSRGBConversion(true, true); });
             // the eye positions brought up to date for frames already on their way, where the runtime can: 1.34.10 leaves
             // it off for Direct3D 12
             Guard([&] { weaver_->enableLateLatching(true); });
@@ -259,6 +256,15 @@ public:
         return Guard([&] {
             weaver_->setInputViewTexture(texture, int(view_w), int(view_h), DXGI_FORMAT_B8G8R8A8_UNORM);
         });
+    }
+
+    // in linear light, as Leia's samples do, the weaver's crosstalk correction takes away the other eye's light in the
+    // amount it leaks, and bright edges ghost less
+    void SetLinear(bool on) override {
+        if (linear_ == int(on)) return;
+        linear_ = on;
+        if (Guard([&] { weaver_->setShaderSRGBConversion(on, on); }))
+            LOGR("leiasr: woven %s", on ? "in linear light" : "as gamma encoded values");
     }
 
     bool Weave(ID3D12GraphicsCommandList* list, uint32_t w, uint32_t h) override {
@@ -321,6 +327,7 @@ private:
     static constexpr uint64_t kLatchCheckEvery = 60;  // weaves
     uint64_t weaves_ = 0;
     int latching_ = -1;  // as last logged, -1 not yet
+    int linear_ = -1;    // as last set, -1 not yet
 };
 
 }  // namespace
