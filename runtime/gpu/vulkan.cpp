@@ -3566,6 +3566,29 @@ void VulkanBackend::SaveScreenshot(const Image& shown) {
 
 void VulkanBackend::DrawFrame(Image* shown, uint32_t index) {
     if (shown) Transition(*shown, kReadOnly);
+#ifndef _WIN32
+    {
+        // Linux has no F12 yet: XBE_SHOT_FRAMES=a,b,c takes a screenshot at those Present counts (1 is the first)
+        static const std::vector<uint64_t> shot_frames = [] {
+            std::vector<uint64_t> v;
+            if (const char* e = std::getenv("XBE_SHOT_FRAMES"))
+                for (const char* q = e; *q;) {
+                    char* end = nullptr;
+                    v.push_back(std::strtoull(q, &end, 10));
+                    if (end == q) break;
+                    q = end;
+                    while (*q == ',') q++;
+                }
+            return v;
+        }();
+        const uint64_t n = presents_ + 1;
+        for (uint64_t f : shot_frames)
+            if (f == n) {
+                g_screenshot = true;
+                LOGR("screenshot: asked at present %llu", (unsigned long long)n);
+            }
+    }
+#endif
     if (shown && g_screenshot.exchange(false)) SaveScreenshot(*shown);
     Image& bb = swap_images_[index];
     // what the image held is not kept
