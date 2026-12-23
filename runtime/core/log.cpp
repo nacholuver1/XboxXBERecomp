@@ -61,8 +61,13 @@ static std::string NoUserName(std::string text) {
         const size_t blen = strlen(base);
         for (size_t at = 0; (at = text.find(base, at)) != std::string::npos; at += blen) {
             if (at > 0 && !strchr(" \t\"'=,(:;[", text[at - 1])) continue;
-            size_t name = at + blen, end = text.find_first_of("/ \t\"'),;]", name);
-            if (end == std::string::npos) end = text.size();
+            // the name runs to the next '/' (spaces and quotes belong to it: O'Neil, Jo Smith); with no '/', to the end of
+            // the text, less closing quotes or brackets
+            size_t name = at + blen, end = text.find('/', name);
+            if (end == std::string::npos) {
+                end = text.size();
+                while (end > name && strchr("'\")],;", text[end - 1])) end--;
+            }
             if (end > name) text.replace(name, end - name, "<user>");
         }
     }
