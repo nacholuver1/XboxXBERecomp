@@ -53,6 +53,15 @@ void SetupGuestBlocks(Thread& t, uint32_t stack_size, uint32_t tls_size) {
     W32(e + 0x12C, t.id);                       // ETHREAD.UniqueThread
 }
 
+// a thread that never ran: give back its guest stack, KPCR and ETHREAD and the reference Bind() took
+void DiscardGuestBlocks(Thread& t) {
+    Unbind(t.ethread);
+    mem::FreeSystem(t.kpcr);
+    mem::FreeSystem(t.ethread);
+    mem::FreeStack(t.stack_top);
+    t.kpcr = t.ethread = t.stack_top = 0;
+}
+
 void InitContext(Thread& t, X86Context& ctx) {
     std::memset(&ctx, 0, sizeof(ctx));
     ctx.esp = (t.tls & ~15u) - 16;
@@ -197,8 +206,11 @@ bool StartThread(ThreadRef t) {
     if (!started) {
         // no thread will ever run the callback: take the guest thread out again and tell the caller
         Unregister(t.get());
-        std::lock_guard<std::mutex> lock(g_start_lock);
-        g_start.erase(t.get());
+        {
+            std::lock_guard<std::mutex> lock(g_start_lock);
+            g_start.erase(t.get());
+        }
+        DiscardGuestBlocks(*t);
     }
     return started;
 }
@@ -217,7 +229,10 @@ void StartHostThread(const char* name, std::function<void(X86Context&)> fn) {
         fn(ctx);
         t_current.reset();
     }))
+    {
         LOGE("thread: could not start host thread %s", n.c_str());
+        DiscardGuestBlocks(*t);
+    }
 }
 
 void ExitThread(uint32_t code) {

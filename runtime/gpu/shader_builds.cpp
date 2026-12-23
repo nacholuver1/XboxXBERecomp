@@ -126,7 +126,10 @@ ID3DBlob* ShaderBuilds::Code(uint64_t hash) {
     ComPtr<ID3DBlob> code = compiler_(s.text, s.entry, s.profile, errors);
     if (!code) {
         LOGE("%s compile failed: %s", s.profile.c_str(), errors.c_str());
-        if (errors.rfind("no DXC", 0) != 0) LOGE("%s", s.text.c_str());  // not the source of every shader a missing DXC fails
+#ifndef _WIN32
+        if (errors.rfind("no DXC", 0) != 0)  // not the source of every shader a missing DXC fails
+#endif
+            LOGE("%s", s.text.c_str());
     }
     lock.lock();
     s.code = std::move(code);

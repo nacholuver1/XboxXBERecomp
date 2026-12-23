@@ -834,11 +834,11 @@ KERNEL_EXPORT(255, PsCreateSystemThreadEx, 10) {
     uint32_t system = a[9];
     ThreadRef t = CreateThread(stack ? stack : 0x10000, tls, system, start, context, suspended);
     // the handle and id are published before the thread runs (it may read them); on a failed start they are released again
-    uint32_t h = NewHandle(t);
+    uint32_t h = handle_out ? NewHandle(t) : 0;
     if (handle_out) W32(handle_out, h);
     if (id_out) W32(id_out, t->id);
     if (!StartThread(t)) {
-        CloseHandle(h);
+        if (h) CloseHandle(h);
         if (handle_out) W32(handle_out, 0);
         if (id_out) W32(id_out, 0);
         return 0xC000009A;  // STATUS_INSUFFICIENT_RESOURCES
@@ -894,11 +894,11 @@ KERNEL_EXPORT(104, KeGetCurrentThread, 0) { return Current()->ethread; }
 
 KERNEL_EXPORT(254, PsCreateSystemThread, 5) {
     ThreadRef t = CreateThread(0x10000, 0, 0, a[2], a[3], false);
-    uint32_t h = NewHandle(t);
+    uint32_t h = a[0] ? NewHandle(t) : 0;
     if (a[0]) W32(a[0], h);
     if (a[1]) W32(a[1], t->id);
     if (!StartThread(t)) {
-        CloseHandle(h);
+        if (h) CloseHandle(h);
         if (a[0]) W32(a[0], 0);
         if (a[1]) W32(a[1], 0);
         return 0xC000009A;  // STATUS_INSUFFICIENT_RESOURCES

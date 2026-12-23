@@ -961,6 +961,12 @@ private:
 
     Assembled asm_;  // kept between draws for its buffers
     uint64_t presents_ = 0;
+#ifndef _WIN32
+    // smoke-test counters of the Linux port, one set per backend instance
+    bool present_ok_ = false;
+    uint64_t smoke_shown_ = 0, smoke_held_ = 0, smoke_failed_ = 0;
+    std::chrono::steady_clock::time_point smoke_last_ = std::chrono::steady_clock::now();
+#endif
     double fps_ = 0;
     std::chrono::steady_clock::time_point fps_t_ = std::chrono::steady_clock::now();
     uint64_t fps_n_ = 0;
@@ -1310,7 +1316,7 @@ void VulkanBackend::OpenPipelineCache() {
     cache_file_ = dir / (std::filesystem::path(exe).stem().wstring() + L"_vulkan.bin");
 #else
     std::error_code self_ec;
-    cache_file_ = dir / (std::filesystem::read_symlink("/proc/self/exe", self_ec).stem().wstring() + L"_vulkan.bin");
+    cache_file_ = dir / (std::filesystem::read_symlink("/proc/self/exe", self_ec).stem().string() + "_vulkan.bin");
 #endif
     std::vector<uint8_t> data;
     if (FILE* f = _wfopen(cache_file_.c_str(), L"rb")) {
@@ -3647,6 +3653,9 @@ void VulkanBackend::PresentImage(uint32_t index) {
     VkResult r = vkQueuePresentKHR(queue_, &pi);
     if (r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_OUT_OF_DATE_KHR) swap_stale_ = true;
     if (r == VK_ERROR_DEVICE_LOST) lost_ = true;
+#ifndef _WIN32
+    present_ok_ = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
+#endif
 }
 
 // the frame slot after the GPU is done with what it held three presents ago
@@ -3723,6 +3732,9 @@ void VulkanBackend::Present(const Surface& front) {
     present_value_[presents_ % (kFrames + 1)].store(value_);
     if (show) {
         perf_swap = PerfClock::now();
+#ifndef _WIN32
+        present_ok_ = false;
+#endif
         PresentImage(index);
         g_perf.swap += PerfMs(perf_swap);
     }
@@ -3730,13 +3742,16 @@ void VulkanBackend::Present(const Surface& front) {
 #ifndef _WIN32
     // every 5 s how many frames the window got (the smoke test of the Linux port reads it)
     {
-        static uint64_t shown_n = 0, held_n = 0;
-        static auto last = std::chrono::steady_clock::now();
-        (show ? shown_n : held_n)++;
-        if (now - last >= std::chrono::seconds(5)) {
-            last = now;
-            LOGR("vulkan: %llu presents, %llu shown, %llu held back (%.1f fps)", (unsigned long long)(presents_ + 1),
-                 (unsigned long long)shown_n, (unsigned long long)held_n, fps_);
+        if (!show)
+            smoke_held_++;
+        else if (present_ok_)
+            smoke_shown_++;
+        else
+            smoke_failed_++;
+        if (now - smoke_last_ >= std::chrono::seconds(5)) {
+            smoke_last_ = now;
+            LOGR("vulkan: %llu presents, %llu shown, %llu held back, %llu failed (%.1f fps)", (unsigned long long)(presents_ + 1),
+                 (unsigned long long)smoke_shown_, (unsigned long long)smoke_held_, (unsigned long long)smoke_failed_, fps_);
         }
     }
 #endif

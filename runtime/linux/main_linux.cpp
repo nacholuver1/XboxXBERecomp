@@ -3,6 +3,7 @@
 // A SIGINT, SIGTERM or a closed window ends the run through the same clean exit as --seconds.
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -18,8 +19,9 @@
 #include "linux/window_linux.h"
 
 namespace {
-volatile std::sig_atomic_t g_signal = 0;
-void OnSignal(int) { g_signal = 1; }
+std::atomic<bool> g_signal{false};
+static_assert(std::atomic<bool>::is_always_lock_free, "signal flag must be lock-free");
+void OnSignal(int) { g_signal.store(true); }
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -64,12 +66,12 @@ int main(int argc, char** argv) {
     }
     // the guest threads run it; this thread handles the window's events until the time is up or a quit comes
     auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
-    while (!g_signal && !linuxwin::g_quit) {
+    while (!g_signal.load() && !linuxwin::g_quit) {
         if (seconds > 0 && std::chrono::steady_clock::now() >= end) break;
         if (linuxwin::g_use_vulkan) linuxwin::Pump(50);
         else std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    if (g_signal || linuxwin::g_quit) LOGR("quit requested (%s)", g_signal ? "signal" : "window");
+    if (g_signal.load() || linuxwin::g_quit) LOGR("quit requested (%s)", g_signal.load() ? "signal" : "window");
     else LOGR("headless run of %d s over", seconds);
     logx::Flush();
     kernel::Shutdown(0);

@@ -170,6 +170,8 @@ void Decommit(uint32_t va, uint32_t size) {
     for (uint64_t p = first; p < end; p += kPage) g_committed[size_t(p >> 12)] = 0;
 }
 
+// NOTE (review): g_committed is read here without g_lock while Commit()/Decommit() write it. Pre-existing on
+// Windows (Codex r3 finding 3); left unchanged on purpose.
 bool IsCommitted(uint32_t va) { return InPhysical(va) || g_committed[va >> 12] != 0; }
 
 void EachCommitted(const std::function<void(uint32_t va, uint32_t size)>& run) {

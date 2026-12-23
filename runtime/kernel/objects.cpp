@@ -105,6 +105,11 @@ void Bind(ObjectRef obj, uint32_t guest) {
     Stamp(guest, serial);
 }
 
+void Unbind(uint32_t guest) {
+    std::lock_guard<std::mutex> lock(g_ptr_lock);
+    g_by_ptr.erase(guest);
+}
+
 ObjectRef FromPointer(uint32_t guest) {
     if (!guest) return nullptr;
     std::lock_guard<std::mutex> lock(g_ptr_lock);
