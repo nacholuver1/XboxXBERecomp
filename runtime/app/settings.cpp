@@ -21,12 +21,25 @@
 #include "gpu/xr.h"
 
 static_assert(stereo::kLeiaSR == 5 && stereo::kOpenXR == 6, "Settings in app.h names these modes by their numbers");
+#include "gpu/backend.h"
 
 namespace app {
 
 namespace {
 
 const char* kModes[] = {"fullscreen", "borderless", "windowed"};
+// by Renderer
+const char* kRenderers[] = {"d3d11", "d3d12", "vulkan"};
+
+// settings files before the renderer key had direct3d = 11 or 12
+Renderer ParseRenderer(const toml::table& t, Renderer fallback) {
+    std::string name = t["renderer"].value_or(std::string());
+    for (uint32_t i = 0; i < std::size(kRenderers); i++) {
+        if (name == kRenderers[i]) return Renderer(i);
+    }
+    if (auto old = t["direct3d"].value<int64_t>()) return *old == 11 ? Renderer::D3D11 : Renderer::D3D12;
+    return fallback;
+}
 
 const char* kStereoModes[stereo::kModes] = {"off", "sbs", "sbs_full", "ou", "ou_full", "leiasr", "openxr"};
 
@@ -35,6 +48,11 @@ std::filesystem::path File() { return ExeDir() / kGame.settings; }
 }  // namespace
 
 const char* StereoModeName(uint32_t mode) { return kStereoModes[mode < stereo::kModes ? mode : 0]; }
+// Direct3D 12 where it runs, as in our releases. Upstream picks Vulkan on Wine and Proton; here Vulkan is opt-in (the
+// renderer setting) until it matches Direct3D 12, because stereoscopic 3D and the headset output are Direct3D 12 only
+Renderer DefaultRenderer() {
+    return gpu::D3D12Supported() ? Renderer::D3D12 : Renderer::D3D11;
+}
 
 Settings& Get() {
     static Settings s;
@@ -100,6 +118,7 @@ void Load() {
     s.fit_hud = t["fit_hud"].value_or(s.fit_hud);
     s.upscale_videos = t["upscale_videos"].value_or(s.upscale_videos);
     s.ai_movies = t["ai_movies"].value_or(s.ai_movies);
+    s.renderer = ParseRenderer(t, s.renderer);
     s.custom_textures = t["custom_textures"].value_or(s.custom_textures);
     s.ai_textures = t["ai_textures"].value_or(s.ai_textures);
     s.sharp_text = t["sharp_text"].value_or(s.sharp_text);
@@ -171,6 +190,7 @@ toml::table Table() {
                   {"fit_hud", s.fit_hud},
                   {"upscale_videos", s.upscale_videos},
                   {"ai_movies", s.ai_movies},
+                  {"renderer", kRenderers[uint32_t(s.renderer)]},
                   {"custom_textures", s.custom_textures},
                   {"ai_textures", s.ai_textures},
                   {"sharp_text", s.sharp_text},
@@ -253,6 +273,8 @@ namespace {
 // one eye's part of the output: half of it in the full side by side and over under modes
 Mode ViewOutput() {
     Mode m = CachedOutput();
+    // stereoscopic 3D and the headset are Direct3D 12 outputs; Vulkan and Direct3D 11 draw the whole picture
+    if (Get().renderer != Renderer::D3D12) return m;
     uint32_t mode = Get().stereo_mode;
     if (mode == stereo::kSideBySideFull) m.width /= 2;
     if (mode == stereo::kOverUnderFull) m.height /= 2;
@@ -311,7 +333,7 @@ std::string TakeNote() {
 float RenderScale(uint32_t guest_height) {
     uint32_t percent = Get().render_percent;
     // VR draws two large pictures: supersampling them leaves the headset's runtime no GPU time (it halves the rate)
-    if (Get().stereo_mode == stereo::kOpenXR && percent > 100) {
+    if (Get().renderer == Renderer::D3D12 && Get().stereo_mode == stereo::kOpenXR && percent > 100) {
         static bool said = false;
         if (!said) LOGR("xr: render size limited to 100%% in VR (render_percent is %u)", percent);
         said = true;

@@ -16,6 +16,14 @@ namespace app {
 enum class DisplayMode : uint32_t { Fullscreen, Borderless, Windowed };
 inline constexpr uint32_t kFpsCapRefresh = 1;  // fps_cap: the monitor's refresh rate
 
+// what draws the frame
+enum class Renderer : uint32_t { D3D11, D3D12, Vulkan };
+inline const char* RendererName(Renderer r) {
+    if (r == Renderer::D3D11) return "Direct3D 11";
+    return r == Renderer::Vulkan ? "Vulkan" : "Direct3D 12";
+}
+Renderer DefaultRenderer();  // Vulkan on Wine and Proton, Direct3D 12 where it runs, else Direct3D 11
+
 struct Settings {
     DisplayMode display_mode = DisplayMode::Borderless;
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
@@ -58,6 +66,7 @@ struct Settings {
     bool fit_hud = true;             // wider than 4:3: 2D (HUD, menus) keeps its shape and 4:3 layout, centered
     bool upscale_videos = true;      // video frames and stills: bicubic and deinterlaced instead of bilinear
     bool ai_movies = true;           // movies/ai/<movie>.mp4 beside the exe drawn in place of the movie (gpu/movies.h)
+    Renderer renderer = DefaultRenderer();  // one that fails to start, or loses the GPU, gives way to the others
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
     bool ai_textures = false;        // images in textures\ai\ (made on the player's PC) too, below the player's own
     bool sharp_text = false;         // the game's text redrawn sharp with a matching Windows font
