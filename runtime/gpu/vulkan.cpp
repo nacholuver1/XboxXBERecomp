@@ -455,6 +455,7 @@ struct Tex {
     uint32_t h = 0;
     uint64_t sig = 0;
     uint64_t frame = 0;
+    uint64_t epoch = 0;    // the lock epoch at the last change check
     uint64_t palette = 0;  // hash of the colours a P8 texture was decoded with
     Tex* swap = nullptr;        // the texture pack's image drawn in its place
     uint64_t pack_key = 0;      // its pack image is still loading
@@ -2483,9 +2484,13 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     uint32_t total = TotalSize(d);
     bool same = SameTexture(tx, d);
     if (!same && !CreateTexture(tx, d, fi, key)) return VK_NULL_HANDLE;
-    // cheap change check once per frame: lock epochs plus a sample of the bytes
-    if (tx.frame != presents_ + 1 || !same || tx.palette != palette.hash) {
+    // cheap change check once per frame, and again after a lock: a title that refills one texture between draws
+    // (Crimson Skies draws each line of menu text through the same one) locks it each time
+    const uint64_t epoch = DirtyEpoch(d.data);
+    if (tx.frame != presents_ + 1 || !same || tx.palette != palette.hash || tx.epoch != epoch) {
+        const bool drawn_before = same && tx.frame == presents_ + 1;  // by an earlier draw of this frame
         tx.frame = presents_ + 1;
+        tx.epoch = epoch;
         tx.palette = palette.hash;
         const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
         auto perf_t = PerfClock::now();
@@ -2495,6 +2500,13 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
             PerfScope perf_up{g_perf.texup};
             g_perf.texups++;
             g_perf.texup_bytes += total;
+            // uploads run before all of the frame's draws: the earlier draws keep the old image, this one gets its own
+            if (drawn_before) {
+                if (!CreateTexture(tx, d, fi, key)) return VK_NULL_HANDLE;
+                tx.frame = presents_ + 1;
+                tx.epoch = epoch;
+                tx.palette = palette.hash;
+            }
             tx.sig = sig;
             UploadTexture(tx, d, fi, p, colours);
             tx.pack_gen = 0;
