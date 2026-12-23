@@ -26,6 +26,7 @@
 #include <backends/imgui_impl_vulkan.h>
 #include <backends/imgui_impl_win32.h>
 #else
+#include "linux/paths_linux.h"
 #include "linux/window_linux.h"
 #endif
 
@@ -1309,6 +1310,9 @@ bool VulkanBackend::CreateLayouts() {
 void VulkanBackend::OpenPipelineCache() {
     std::error_code ec;
     std::filesystem::path dir = app::ExeDir() / "shadercache";
+#ifndef _WIN32
+    dir = linuxpaths::DataDir() / "shadercache";  // a player's install may be read only (XDG, RECOMPLAUNCHER_DATA)
+#endif
     std::filesystem::create_directories(dir, ec);
 #ifdef _WIN32
     wchar_t exe[MAX_PATH];
@@ -3550,6 +3554,9 @@ void VulkanBackend::SaveScreenshot(const Image& shown) {
              tm.wDay, tm.wHour, tm.wMinute, tm.wSecond);
     std::error_code ec;
     std::filesystem::path dir = app::ExeDir() / "screenshots";
+#ifndef _WIN32
+    dir = linuxpaths::DataDir() / "screenshots";
+#endif
     std::filesystem::create_directories(dir, ec);
     // a name no file has and no earlier screenshot of this run took: those are written off thread, maybe not yet
     static std::unordered_set<std::wstring> taken;

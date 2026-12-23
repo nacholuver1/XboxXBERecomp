@@ -6,6 +6,8 @@
 //    writer (stored deflate blocks, no library).
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <mutex>
 #include <thread>
@@ -120,7 +122,17 @@ std::vector<uint8_t> EncodePng(const std::vector<uint8_t>& bgra, uint32_t w, uin
 
 }  // namespace
 
+namespace {
+std::atomic<int> g_pending_writes{0};
+}
+
+// shutdown (kernel::Shutdown, Linux only): wait up to 10 s for the screenshot writers still running
+void DrainPngWrites() {
+    for (int i = 0; i < 1000 && g_pending_writes.load() > 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+}
+
 void WritePngAsync(std::filesystem::path path, std::vector<uint8_t> bgra, uint32_t w, uint32_t h, void (*done)(bool)) {
+    g_pending_writes++;
     std::thread([path = std::move(path), px = std::move(bgra), w, h, done] {
         std::vector<uint8_t> png = EncodePng(px, w, h);
         bool ok = false;
@@ -131,6 +143,7 @@ void WritePngAsync(std::filesystem::path path, std::vector<uint8_t> bgra, uint32
         if (ok) LOGR("screenshot: %s", path.c_str());
         else LOGE("screenshot: %s not written", path.c_str());
         if (done) done(ok);
+        g_pending_writes--;
     }).detach();
 }
 

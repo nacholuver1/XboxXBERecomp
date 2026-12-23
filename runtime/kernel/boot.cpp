@@ -19,6 +19,11 @@
 #include <windows.h>
 #endif
 #include "xbe/xbe.h"
+#ifndef _WIN32
+namespace gpu::texturedumper {
+void DrainPngWrites();  // linux/gpu_stubs_linux.cpp
+}
+#endif
 
 namespace dispatch {
 void Init();
@@ -295,6 +300,9 @@ void Relaunch(const char* exe) {
 #endif
 
 void Shutdown(int code) {
+#ifndef _WIN32
+    ::gpu::texturedumper::DrainPngWrites();  // a screenshot being written is finished before the process ends
+#endif
     LOGR("Exit (%d)", code);
     logx::Flush();
     std::_Exit(code);
