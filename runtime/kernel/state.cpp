@@ -37,10 +37,18 @@ bool Empty(uint32_t page) {
     return p[0] == 0 && std::equal(p, p + mem::kPage - 1, p + 1);
 }
 
+std::FILE* OpenText(const std::filesystem::path& path) {
+#ifdef _WIN32
+    return _wfopen(path.c_str(), L"w");
+#else
+    return std::fopen(path.c_str(), "w");
+#endif
+}
+
 // memory.bin holds the pages that are not all zero, memory.txt where each run of them starts
 void WriteMemory(const std::filesystem::path& dir) {
     std::ofstream bytes(dir / "memory.bin", std::ios::binary);
-    std::FILE* index = _wfopen((dir / "memory.txt").c_str(), L"w");
+    std::FILE* index = OpenText(dir / "memory.txt");
     if (!index) return;
     std::fprintf(index, "address size offset in memory.bin, zero pages left out\n");
     uint64_t offset = 0;
@@ -69,14 +77,14 @@ void WriteMemory(const std::filesystem::path& dir) {
 void WriteState(const std::filesystem::path& dir) {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    if (std::FILE* out = _wfopen((dir / "threads.txt").c_str(), L"w")) {
+    if (std::FILE* out = OpenText(dir / "threads.txt")) {
         for (const ThreadRef& t : Threads()) {
             if (t->ctx) WriteThread(out, *t);
         }
         std::fclose(out);
     }
     WriteMemory(dir);
-    LOGR("capture: guest threads and memory into %ls", dir.c_str());
+    LOGR("capture: guest threads and memory into %s", dir.string().c_str());
 }
 
 }  // namespace kernel

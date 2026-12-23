@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstring>
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -11,6 +12,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace kernel {
 
@@ -46,9 +51,35 @@ std::string Upper(std::string s) {
 
 Disc::~Disc() {
     if (file_ == -1) return;
+#ifdef _WIN32
     CloseHandle(HANDLE(file_));
+#else
+    close(int(file_));
+#endif
 }
 
+#ifndef _WIN32
+// pread carries its own position, so threads reading at once do not queue on one descriptor
+uint32_t Disc::ReadAt(uint64_t at, void* out, uint32_t len) const {
+    uint32_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(int(file_), static_cast<uint8_t*>(out) + done, len - done, off_t(at + done));
+        if (n <= 0) break;
+        done += uint32_t(n);
+    }
+    return done;
+}
+
+bool Disc::Open(const std::filesystem::path& path, std::string& error) {
+    path_ = path;
+    file_ = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (file_ == -1) {
+        error = "cannot open the file";
+        return false;
+    }
+    return OpenVolume(error);
+}
+#else
 // each read carries its own position, so threads reading at once do not queue on one handle
 uint32_t Disc::ReadAt(uint64_t at, void* out, uint32_t len) const {
     thread_local HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -69,6 +100,12 @@ bool Disc::Open(const std::filesystem::path& path, std::string& error) {
         error = "cannot open the file";
         return false;
     }
+    return OpenVolume(error);
+}
+#endif
+
+// the volume descriptor and the folders, once the file is open
+bool Disc::OpenVolume(std::string& error) {
     for (uint64_t base : kPartitions) {
         uint8_t volume[kSector];
         if (ReadAt(base + kVolume, volume, kSector) != kSector || std::memcmp(volume, kMagic, kMagicSize) != 0 ||

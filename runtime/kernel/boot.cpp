@@ -9,6 +9,7 @@
 #include "gpu/xr.h"
 #include "kernel/kernel.h"
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -16,6 +17,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#endif
 #include "xbe/xbe.h"
 
 namespace dispatch {
@@ -209,6 +211,16 @@ const char* ImageExe(std::string xbe_path) {
     return nullptr;
 }
 
+#ifndef _WIN32
+// no handover and no relaunch into a second executable on Linux yet
+std::wstring HandoverEvent(unsigned long process) { return L"Handover-" + std::to_wstring(process); }
+
+void Relaunch(const char* exe) {
+    LOGE("relaunch into %s is not supported on Linux yet", exe);
+    logx::Flush();
+    std::_Exit(0);
+}
+#else
 std::wstring HandoverEvent(unsigned long process) {
     return L"Local\\" + std::wstring(app::kGame.name) + L"Handover-" + std::to_wstring(process);
 }
@@ -281,6 +293,7 @@ void Relaunch(const char* exe) {
     xr::StopForExit();  // a live headset session makes the process's exit slow, and the new instance waits for it
     std::_Exit(0);
 }
+#endif
 
 void Shutdown(int code) {
     LOGR("Exit (%d)", code);

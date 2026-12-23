@@ -1,3 +1,4 @@
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -5,6 +6,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -19,6 +21,7 @@
 #include "kernel/kernel.h"
 #include "xdk/hle.h"
 
+#ifdef _WIN32
 #include <intrin.h>
 
 // the C runtime functions the game code DLL calls, passed on to the DLLs that have them
@@ -39,6 +42,7 @@
 #pragma comment(linker, "/EXPORT:exp2=ucrtbase.exp2")
 #pragma comment(linker, "/EXPORT:ldexp=ucrtbase.ldexp")
 #pragma comment(linker, "/EXPORT:frexp=ucrtbase.frexp")
+#endif
 
 namespace {
 
@@ -65,6 +69,17 @@ constexpr uint32_t kKernelThunkBase = 0xFE000000;
 namespace dispatch {
 
 // the game code DLL and its tables; data comes by name, as the delay loaded imports carry only functions
+#ifndef _WIN32
+// Linux: the recompiled code is linked into the executable, its tables are plain symbols
+bool Load(const std::filesystem::path&) {
+    g_mappings = X86FuncMappings;
+    g_continuations = X86Continuations;
+    g_lo = X86CodeBase;
+    g_hi = X86CodeEnd;
+    g_entry = X86EntryPoint;
+    return true;
+}
+#else
 bool Load(const std::filesystem::path& dll) {
     HMODULE m = LoadLibraryW(dll.c_str());
     if (!m) return false;
@@ -84,6 +99,7 @@ bool Load(const std::filesystem::path& dll) {
     g_entry = *entry;
     return true;
 }
+#endif
 
 uint32_t EntryPoint() { return g_entry; }
 bool InCode(uint32_t va) { return va >= g_lo && va < g_hi; }
@@ -253,7 +269,9 @@ void x86_trap(X86Context& ctx, uint32_t va, const char* what) {
     LOGE("guest trap at %08X: %s", va, what);
     kernel::LogGuestStack(ctx, 64);
     logx::Flush();
+#ifdef _WIN32
     __debugbreak();
+#endif
     std::abort();
 }
 

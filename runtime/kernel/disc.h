@@ -37,6 +37,7 @@ public:
 private:
     uint32_t ReadAt(uint64_t at, void* out, uint32_t len) const;
     bool ReadDir(Entry& dir, int depth);
+    bool OpenVolume(std::string& error);
 
     intptr_t file_ = -1;  // HANDLE or fd
     std::filesystem::path path_;

@@ -28,7 +28,12 @@ static FILE* g_file = nullptr;
 static std::string g_path;
 static auto g_start = std::chrono::steady_clock::now();
 
-constexpr int kKeep = 30;          // debug: runs kept
+#ifndef _WIN32
+#include <strings.h>
+#define _strnicmp strncasecmp
+#endif
+
+constexpr int kKeep = 30;         // debug: runs kept
 constexpr int kKeepReleases = 3;   // release: earlier sessions kept
 
 // <drive>:\Users\<name>\ and, under Wine/Proton, <drive>:\home\<name>\ (either slash, any case) get <user> for the
