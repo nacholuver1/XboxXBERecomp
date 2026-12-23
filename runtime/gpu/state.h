@@ -177,6 +177,7 @@ struct State {
     struct Stream {
         uint32_t vb = 0;  // guest D3DVertexBuffer
         uint32_t stride = 0;
+        uint32_t offset = 0;  // of its first vertex in the buffer
     };
     std::array<Stream, 16> streams{};
     uint32_t index_buffer = 0, index_data = 0, base_vertex = 0;
@@ -200,6 +201,7 @@ struct State {
     std::array<stereo::Anchor, stereo::kAnchors> anchors{};
     uint32_t anchor_count = 0;
     uint32_t anchor_first = 0;  // where the points of the latest placement start
+    uint32_t reads_viewport_matrix = 0;  // the title's programs use GetProjectionViewportMatrix
     // each register's last immediate value, read by draws whose streams leave the register out
     std::array<std::array<float, 4>, 16> attr = UnsetAttributes();
 };

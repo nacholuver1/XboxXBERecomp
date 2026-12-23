@@ -6,6 +6,7 @@
 #include <dxgiformat.h>
 
 #include "core/log.h"
+#include "gpu/shaders.h"
 #include "kernel/kernel.h"
 
 namespace gpu {
@@ -260,6 +261,11 @@ uint32_t StrideOf(const State& s, const VertexShader& layout, const VertexShader
     return st.stride ? st.stride : layout.stream_stride[size_t(in.stream)];
 }
 
+// guest address of a stream's first vertex
+uint32_t StreamData(const State::Stream& st) {
+    return mem::VirtualFromPhysical(kernel::R32(st.vb + kResData)) + st.offset;
+}
+
 constexpr uint32_t kStrideAlign = 4;            // the input assembler reads strides in dwords
 constexpr uint32_t kElementOffsetEnd = 0x10000;  // the element offset is stored as uint16_t
 
@@ -290,7 +296,7 @@ bool RangeMapped(const State& s, const Inputs& inputs, const DrawRange& d) {
         const auto& in = inputs.layout.inputs[size_t(inputs.regs[k])];
         const auto& st = s.streams[size_t(in.stream)];
         uint32_t stride = StrideOf(s, inputs.layout, in);
-        uint32_t data = mem::VirtualFromPhysical(R32(st.vb + kResData));
+        uint32_t data = StreamData(st);
         uint64_t lo = uint64_t(data) + uint64_t(d.first_vertex) * stride;
         uint64_t hi = lo + uint64_t(d.span) * stride;
         bool mapped = hi <= 0x100000000ull;
@@ -320,7 +326,7 @@ int AddRawBuffer(const State& s, const VertexShader& layout, const VertexShader:
     using namespace kernel;
     const auto& st = s.streams[size_t(in.stream)];
     uint32_t stride = StrideOf(s, layout, in);
-    const uint8_t* data = static_cast<const uint8_t*>(HostPtr(mem::VirtualFromPhysical(R32(st.vb + kResData))));
+    const uint8_t* data = static_cast<const uint8_t*>(HostPtr(StreamData(st)));
     int slot = int(out.buffer_count);
     if (dense) {
         out.buffers[out.buffer_count++] = {data + size_t(d.first_vertex) * stride, d.span * stride, stride};
@@ -433,7 +439,7 @@ bool AssembleConverted(const State& s, const Inputs& inputs, const DrawRange& d,
     for (int k = 0; k < nregs; k++) {
         const auto& in = inputs.layout.inputs[size_t(inputs.regs[k])];
         const auto& st = s.streams[size_t(in.stream)];
-        uint32_t data = mem::VirtualFromPhysical(R32(st.vb + kResData));
+        uint32_t data = StreamData(st);
         uint32_t stride = StrideOf(s, inputs.layout, in);
         const uint8_t* src = static_cast<const uint8_t*>(HostPtr(data + in.offset));
         for (uint32_t v = 0; v < n; v++) {
@@ -510,6 +516,10 @@ bool Assemble(const State& s, uint32_t prim, uint32_t start, uint32_t count, con
     Inputs inputs = {*layout, regs, nregs};
     if (!RangeMapped(s, inputs, d)) return false;
     if (out.pretransformed) ScreenRange(s, *layout, d, out);
+
+    const auto& position = layout->inputs[size_t(regs[0])];
+    uint32_t mesh[4] = {StreamData(s.streams[size_t(position.stream)]), d.first_vertex, d.span, count};
+    out.mesh = Hash(mesh, sizeof(mesh));
 
     // the guest's own vertices when the input assembler can read every element of them
     bool raw = RawReadable(s, inputs);

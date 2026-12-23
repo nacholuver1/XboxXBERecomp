@@ -2,6 +2,7 @@
 #include <dxgiformat.h>
 
 #include <cstdint>
+#include <unordered_set>
 #include <vector>
 
 namespace gpu {
@@ -15,10 +16,12 @@ struct TargetBase {
     uint64_t epoch = 0, sig = 0;  // last lock seen, guest memory as last matched
     uint64_t tick = 0;            // order of the last write, to tell which eye's copy is newer
     bool drawn = false;           // the GPU wrote it since the last readback
+    bool program_depth = false;   // only vertex programs wrote its depth since the clear
+    std::unordered_set<uint64_t> program_meshes;  // Assembled::mesh of draws whose depth came from programs
     std::vector<uint8_t> read;    // what Sync left in guest memory
     DXGI_FORMAT fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
-    float range = 1;         // colour held divided by it until the extension resolves the target
-    uint64_t tag = ~0ull;    // the extension's
+    float range = 1;         // colour held divided by it until the hooks resolve the target
+    uint64_t tag = ~0ull;    // the hooks'
 };
 
 }  // namespace gpu

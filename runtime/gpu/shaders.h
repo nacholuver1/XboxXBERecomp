@@ -14,13 +14,18 @@ struct TexInfo {
     uint8_t kind = kTexNone;
     uint8_t rect = 0;    // linear texture, coordinates in texels
     uint8_t shadow = 0;  // depth texture: 1 D24, 2 D16
-    uint8_t flags = 0;   // kTexWide, kTexTarget; bits 0 and 1 are a backend extension's
+    uint8_t flags = 0;   // kTexWide, kTexTarget, kTexSign; bits 0 and 1 are a backend extension's
+    uint8_t flags2 = 0;  // kTexUpscale, kTexBumpBase (D3D12 only; a TexInfo is compared bytewise, keep it free of padding)
 };
 enum : uint8_t {
     kTexWide = 4,    // an upscaled target shrunk by the pass: each tap averaged over console texels
     kTexTarget = 8,  // a render target, read where the console's pixel offset puts it (DrawConstants::rtshift)
-    kTexUpscale = 16,  // a large linear image magnified on screen (video frames, stills): upscale() instead of a tap
-    kTexBumpBase = 32,  // the game's own 8 bit texels, bilinear min and mag, no bias: a bump env stage decodes du dv per texel (sbumpt)
+    kTexSign = 16,   // times TextureDesc::sign, bits 4 to 7
+};
+// TexInfo::flags2, ours (flags has no free bit left: 4 to 7 are kTexSign)
+enum : uint8_t {
+    kTexUpscale = 1,  // a large linear image magnified on screen (video frames, stills): upscale() instead of a tap
+    kTexBumpBase = 2,  // the game's own 8 bit texels, bilinear min and mag, no bias: a bump env stage decodes du dv per texel (sbumpt)
 };
 
 struct PixelKey {
@@ -36,7 +41,7 @@ struct PixelKey {
     uint32_t proj = 0;       // fixed function: bit per stage sampled at coordinates divided by w
     uint32_t quad = 0;       // a screen quad: QuadHlsl
     uint32_t alphatest = 0;  // alpha test on: only then may the shader discard, which turns off early depth tests
-    uint32_t colorsign = 0;  // D3DTSS_COLORSIGN per stage, 4 bits each: A R G B signed (the top nibble of the state)
+    uint32_t variant = 0;    // ShaderHooks::PixelVariant
     bool operator==(const PixelKey& o) const;
 };
 
@@ -56,14 +61,17 @@ struct FixedKey {
     uint32_t light = 0;    // bit 0 lighting, 1 specular, 2 local viewer, 3 normalize, then D3DMCS 2 bits each from bit 8:
                            // diffuse, specular, ambient, emissive (material when the vertex lacks that colour)
     uint32_t types = 0;    // D3DLIGHTTYPE per light, 2 bits each, 0 off
+    uint32_t screen = 0;   // positions as programs on GetProjectionViewportMatrix compute them, so EQUAL passes match
     uint32_t tex[4] = {};  // per stage: coordinate set, texgen at bit 4, D3DTTFF count at bit 8, projected bit 11, set size at bit 12
 };
 FixedKey MakeFixedKey(const State& s);
+bool ScreenPositions(const State& s);  // FixedKey::screen
 std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode = 0, const FixedKey& f = {});
 std::string PixelHlsl(const PixelKey& k);
 // a screen quad's vertex or pixel shader: texture coordinates as the quad was drawn, before its far edges were pulled
 // out, and no further out than the console's first and last pixel centres across it
 std::string QuadHlsl(std::string s);
+std::string QuadHlsl(std::string s, const PixelKey* k);  // k: a pixel shader's key, null for a vertex shader
 // depth stored reversed (1 at the near clip, 0 at the far one) from DrawConstants::zparams, for a vertex shader
 std::string ReversedDepthHlsl(std::string s);
 // a program that writes screen positions itself: the offset the console's library adds taken back out, so they land
@@ -87,6 +95,11 @@ struct ShaderHooks {
     virtual std::string Fetched(const TexInfo&, int) const { return {}; }
     // outc to the target, after the alpha test
     virtual std::string Output() const;
+    // which version of its shaders a draw takes, 0 the console's; Vertex and Pixel write the others from its HLSL
+    virtual uint32_t VertexVariant(const State&) const { return 0; }
+    virtual uint32_t PixelVariant(const State&) const { return 0; }
+    virtual std::string Vertex(std::string hlsl, uint32_t /*variant*/) const { return hlsl; }
+    virtual std::string Pixel(std::string hlsl, uint32_t /*variant*/) const { return hlsl; }
 };
 inline const ShaderHooks* g_shader_hooks = nullptr;
 inline bool g_reversed_depth = false;  // the renderer stores depth reversed: shadow compares turn r with it

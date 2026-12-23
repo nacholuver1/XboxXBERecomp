@@ -6,6 +6,10 @@
 #include "app/app.h"
 #include "gpu/state.h"
 
+namespace kernel {
+struct HostPicture;
+}
+
 namespace gpu {
 
 // D3DCLEAR flags as the XDK defines them
@@ -30,8 +34,12 @@ public:
     virtual void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects_va,
                       uint32_t dst_points_va, float src_kx, float src_ky) = 0;
     virtual void Present(const Surface& front) = 0;
+    // RenderHooks::Command
+    virtual void Command(const State& /*s*/, uint32_t /*id*/, const float* /*p*/, uint32_t /*n*/) {}
     // the CPU is about to touch this resource's memory: write GPU results back first
     virtual void Sync(uint32_t data_va, uint32_t size) = 0;
+    // a target's picture at the size the host drew it, false when there is none
+    virtual bool ReadPicture(uint32_t /*data_va*/, kernel::HostPicture& /*out*/) { return false; }
     // a lock that does not wait for the GPU (NOOVERWRITE): a result a frame or two old is what the console gives too
     virtual void SyncLate(uint32_t data_va) = 0;
     // SyncLate in two for the render thread: DeliverLate (any thread) writes the newest finished copy to guest memory,
@@ -67,7 +75,7 @@ std::unique_ptr<Backend> CreateVulkanBackend();
 bool D3D12Supported();
 // a Vulkan 1.3 device with what the Vulkan renderer needs
 bool VulkanSupported();
-// the renderer a setting gets: always Direct3D 12 with an extension, which is written for it
+// the renderer a setting gets
 app::Renderer Renderer(app::Renderer setting);
 std::unique_ptr<Backend> CreateRenderer(app::Renderer setting);  // Renderer(setting)'s backend
 // the same backend driven from a thread of its own: calls return once recorded
@@ -81,7 +89,7 @@ inline std::atomic<uint64_t> g_perf_capture_ns{0}, g_perf_wait_ns{0}, g_perf_wai
 inline std::atomic<uint64_t> g_perf_wait_kind_ns[6];  // read-back, resource, fence, flush, copy, next frame
 inline std::atomic<uint64_t> g_perf_sync_late{0}, g_perf_sync_block{0};  // read-backs the title waited for, by cause
 
-// F3: save the next frame, every draw and target, under diag::CaptureDir
+// F3: save the next frame, every draw and target; stays set while the title presents nothing
 inline std::atomic<bool> g_capture{false};
 // F12: the next presented frame, without the overlays, as a PNG in screenshots\ beside the exe, then an app::PostNote
 inline std::atomic<bool> g_screenshot{false};

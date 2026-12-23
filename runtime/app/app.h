@@ -22,12 +22,15 @@ inline const char* RendererName(Renderer r) {
 Renderer DefaultRenderer();  // Vulkan on Wine and Proton, Direct3D 12 where it runs, else Direct3D 11
 
 struct Settings {
+    std::string monitor;  // a Monitor::device, empty for the primary
     DisplayMode display_mode = DisplayMode::Borderless;
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
     uint32_t render_percent = 100;   // of the output height
     uint32_t fps_cap = 60;           // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
+    uint32_t colour_blind = 0;       // 0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia
     bool vsync = true;
     bool hdr_output = false;         // HDR10 on a display with Windows HDR on
+    uint32_t msaa = 0;               // samples a pixel, 0 off
     uint32_t aniso = 0;              // 0 as the game asks
     bool fxaa = false;               // FXAA on the presented frame
     bool fsr = true;                 // a frame stretched up to the output: FSR 1 upscaling instead of bilinear
@@ -72,6 +75,8 @@ struct Settings {
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS
     uint32_t language = 1;             // the console's language (XC_LANGUAGE): 1 English, 2 Japanese, 3 German,
                                        // 4 French, 5 Spanish, 6 Italian, 7 Korean, 8 Chinese (traditional)
+    bool async_shaders = true;         // draws wait for new shaders off the render thread, settings file only
+    bool pause_on_focus_loss = true;   // the game and its sound stop while the window is in the background
     uint32_t audio_output = 0;         // audio::kOutputAuto, Stereo, Surround or Mono
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
     std::string game_path;                 // the game: a disc image (.iso) or a folder with the xbe; empty: assets
@@ -92,6 +97,15 @@ struct Mode {
 };
 Mode Desktop();
 Mode Output();
+Mode CachedOutput();  // Output, cheap enough to ask every frame
+struct Monitor {
+    std::string device;  // \\.\DISPLAY1
+    int number;          // Windows' own number for it
+    Mode desktop;
+    bool primary;
+};
+std::vector<Monitor> Monitors();               // the connected ones in number order, never empty
+void* FindMonitor(const std::string& device);  // HMONITOR, the primary for empty or an unplugged one
 float RenderScale(uint32_t guest_height);
 // the output is 3:2 or wider: the console reports a widescreen TV and the frame is shown 16:9, else 4:3 as on a 4:3 TV
 bool Widescreen();
@@ -141,5 +155,6 @@ std::recursive_mutex& UiLock();
 
 // sleeps out the rest of the frame for the fps cap
 void Pace();
+void WaitForFocus();  // the title's thread, before a present: pause_on_focus_loss
 
 }  // namespace app

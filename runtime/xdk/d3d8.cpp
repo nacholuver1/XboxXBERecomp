@@ -22,6 +22,8 @@
 #include "app/app.h"
 #include "core/diag.h"
 #include "gpu/backend.h"
+#include "gpu/capture.h"
+#include "gpu/render_hooks.h"
 #include "gpu/shaders.h"
 #include "gpu/simple_dirty.h"
 #include "gpu/texture.h"
@@ -129,9 +131,29 @@ bool InCode(uint32_t va);  // cpu/dispatch.cpp
 #define SYM_D3DDevice_GetProjectionViewportMatrix FFFFFE12
 #define HAS_D3DDevice_GetProjectionViewportMatrix 0
 #endif
+#ifndef SYM_D3DVertexBuffer_Lock2
+#define SYM_D3DVertexBuffer_Lock2 FFFFFE14
+#define HAS_D3DVertexBuffer_Lock2 0
+#endif
 #ifndef SYM_D3DDevice_IsBusy
 #define SYM_D3DDevice_IsBusy FFFFFE13
 #define HAS_D3DDevice_IsBusy 0
+#endif
+#ifndef SYM_D3DDevice_UpdateOverlay
+#define SYM_D3DDevice_UpdateOverlay FFFFFE15
+#define HAS_D3DDevice_UpdateOverlay 0
+#endif
+#ifndef SYM_D3DDevice_SetVertexShaderInput
+#define SYM_D3DDevice_SetVertexShaderInput FFFFFE17
+#define HAS_D3DDevice_SetVertexShaderInput 0
+#endif
+#ifndef SYM_CMiniport_LoadGammaRamp
+#define SYM_CMiniport_LoadGammaRamp FFFFFE18
+#define HAS_CMiniport_LoadGammaRamp 0
+#endif
+#ifndef SYM_D3D_UpdateProjectionViewport
+#define SYM_D3D_UpdateProjectionViewport FFFFFE16
+#define HAS_D3D_UpdateProjectionViewport 0
 #endif
 
 namespace d3d {
@@ -156,12 +178,23 @@ constexpr uint32_t kDevPush = XDK_CDevice_Push, kDevThreshold = XDK_CDevice_Push
                    kDevBackBuffer = XDK_CDevice_BackBuffer, kDevFrontBuffer = XDK_CDevice_FrontBuffer,
                    kDevZScale = XDK_CDevice_ZScale, kDevSuperX = XDK_CDevice_SuperSampleX,
                    kDevSuperY = XDK_CDevice_SuperSampleY, kDevTransforms = XDK_CDevice_Transforms,
-                   kDevPalettes = XDK_CDevice_Palettes, kDevReportPages = XDK_CDevice_ReportPages;
+                   kDevPalettes = XDK_CDevice_Palettes, kDevReportPages = XDK_CDevice_ReportPages,
+                   kDevOverlaySurface = XDK_CDevice_OverlaySurface, kDevOverlayFlip = XDK_CDevice_OverlayFlip;
 constexpr uint32_t kStageStates = XDK_TextureState_Stage, kStreamSize = XDK_Stream_Size;
 
 gpu::State g_state;
 std::unique_ptr<gpu::Backend> g_backend;
 std::recursive_mutex g_lock;
+
+// SetVertexShaderInput's streams and inputs, which draws take in place of SetStreamSource's and the bound shader's
+struct VertexInput {
+    bool on = false;
+    decltype(gpu::State::streams) streams{};
+    gpu::VertexShader layout;                  // the inputs alone
+    std::shared_ptr<gpu::VertexShader> bound;  // the shader the draws have bound
+    std::shared_ptr<gpu::VertexShader> made;   // its program reading layout
+};
+VertexInput g_vertex_input;
 
 // every write to g_state.simple goes through here or marks it
 void SetSimple(uint32_t method, uint32_t v) {
@@ -299,7 +332,23 @@ uint32_t HostTss(uint32_t guest) {
     return guest < XDK_TextureState_Sampler ? guest + gpu::kTssColorOp : guest - XDK_TextureState_Sampler;
 }
 
+// D3D_RenderState's complex states as last read or written here
+std::array<uint32_t, gpu::kRsMax - gpu::kRsComplexFirst> g_library_rs{};
+
+// a complex state the array holds a new value for came from a setter link time code inlined in the title
+void SyncComplex(bool take) {
+    for (uint32_t i = 0; i < g_library_rs.size(); i++) {
+        uint32_t guest = GuestRs(gpu::kRsComplexFirst + i);
+        if (guest == kNoState) continue;
+        uint32_t value = R32(kRenderState + guest * 4);
+        if (value == g_library_rs[i]) continue;
+        g_library_rs[i] = value;
+        if (take) g_state.rs[gpu::kRsComplexFirst + i] = value;
+    }
+}
+
 void SyncDeferred() {
+    SyncComplex(true);
     // deferred states live in the title's memory, the inline SetRenderState and SetTextureStageState write them
     for (uint32_t i = gpu::kRsDeferredFirst; i < gpu::kRsComplexFirst; i++) {
         uint32_t g = GuestRs(i);
@@ -342,7 +391,16 @@ void UpdateViewportConstants() {
 void SetComplex(uint32_t rs, uint32_t v) {
     g_state.rs[rs] = v;
     uint32_t g = GuestRs(rs);
-    if (g != kNoState) W32(kRenderState + g * 4, v);
+    if (g == kNoState) return;
+    W32(kRenderState + g * 4, v);
+    if (rs >= gpu::kRsComplexFirst) g_library_rs[rs - gpu::kRsComplexFirst] = v;
+}
+
+// kept in the library's array too: titles compare with it and skip a state that already matches
+void SetComplexTexture(uint32_t stage, uint32_t state, uint32_t v) {
+    stage &= 3;
+    g_state.tss[stage][state] = v;
+    W32(kTextureState + (stage * kStageStates + state) * 4, v);
 }
 
 // The library's default render and texture stage states; its pushes land in the scratch buffer
@@ -445,6 +503,11 @@ void VerticalBlank(X86Context& ctx) {
 gpu::State& State() { return g_state; }
 std::recursive_mutex& Lock() { return g_lock; }
 
+void Post(uint32_t id, const float* p, uint32_t n) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (g_backend) g_backend->Command(g_state, id, p, n);
+}
+
 }  // namespace d3d
 
 using namespace d3d;
@@ -467,6 +530,8 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
     W32(kDevicePtr, kDevice);
     ScratchPush();
     g_state = gpu::State{};
+    SyncComplex(false);
+    g_vertex_input = {};
     gpu::MarkAllSimple();
     gpu::g_simple_tracked = true;
     SetFrameBuffers("CreateDevice", a[4]);
@@ -549,6 +614,15 @@ HLE_STDCALL(D3D_BlockOnNonSurfaceResource, 1) {
     }
     gpu::MarkDirty(a[0]);
     return 0;
+}
+// (vertex buffer, flags): its memory. Link time code builds wait inside it on GPU time stamps the host does not keep
+HLE_STDCALL(D3DVertexBuffer_Lock2, 2) {
+    constexpr uint32_t kNoWait = 0xA0;  // D3DLOCK_READONLY, D3DLOCK_NOOVERWRITE
+    if (!(a[1] & kNoWait) && g_backend) {
+        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        g_backend->WaitResource(a[0]);
+    }
+    return mem::VirtualFromPhysical(R32(a[0] + 4));
 }
 HLE_STDCALL(D3DResource_IsBusy, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
@@ -673,15 +747,99 @@ HLE_STDCALL(D3DDevice_SetBackBufferScale, 2) {
     g_bb_y = ArgF(a, 1);
     return 0;
 }
-HLE_STDCALL(D3DDevice_EnableOverlay, 1) { return 0; }
-// the front buffer, read back at the guest size, is kept for the next instance after a quick reboot, which may
-// fade from it at its first frames
+
+namespace {
+
+// The overlay shows a YUY2 or UYVY surface over the frame buffer, as movie players use it. The host converts it into a
+// surface of its own and presents that until the overlay is turned off
+constexpr uint32_t kFmtLinA8R8G8B8 = 0x12;
+constexpr uint32_t kFmtYuy2 = 0x24;
+constexpr uint32_t kFmtUyvy = 0x25;
+constexpr uint32_t kMaxOverlaySide = 4096;
+uint32_t g_overlay = 0;
+uint32_t g_overlay_size = 0;
+bool g_overlay_on = false;
+
+uint32_t Clamp8(int v) { return uint32_t(std::clamp(v, 0, 255)); }
+
+// BT.601, video range
+uint32_t Argb(int y, int u, int v) {
+    int c = 298 * (y - 16) + 128;
+    int d = u - 128;
+    int e = v - 128;
+    uint32_t r = Clamp8((c + 409 * e) >> 8);
+    uint32_t g = Clamp8((c - 100 * d - 208 * e) >> 8);
+    uint32_t b = Clamp8((c + 516 * d) >> 8);
+    return 0xFF000000u | r << 16 | g << 8 | b;
+}
+
+// the source rectangle of a surface into g_overlay, made at its size
+bool ConvertOverlay(uint32_t surface, uint32_t rect) {
+    uint32_t fmt = R32(surface + 12) >> 8 & 0xFF;
+    uint32_t size = R32(surface + 16);
+    if (fmt != kFmtYuy2 && fmt != kFmtUyvy) return false;
+    uint32_t x0 = R32(rect) & ~1u;
+    uint32_t y0 = R32(rect + 4);
+    uint32_t w = (R32(rect + 8) - x0) & ~1u;
+    uint32_t h = R32(rect + 12) - y0;
+    if (!w || !h || w > kMaxOverlaySide || h > kMaxOverlaySide) return false;
+    if (g_overlay_size != (w | h << 16)) {
+        g_overlay = NewSurface(w, h, kFmtLinA8R8G8B8, 4);
+        g_overlay_size = w | h << 16;
+    }
+    uint32_t src_pitch = ((size >> 24 & 0xFF) + 1) * 64;
+    uint32_t dst_pitch = (w * 4 + 63) & ~63u;
+    const uint8_t* src = static_cast<const uint8_t*>(HostPtr(mem::VirtualFromPhysical(R32(surface + 4))));
+    uint8_t* dst = static_cast<uint8_t*>(HostPtr(mem::VirtualFromPhysical(R32(g_overlay + 4))));
+    // YUY2: Y0 U Y1 V, UYVY: U Y0 V Y1
+    int luma = fmt == kFmtUyvy ? 1 : 0;
+    int chroma = 1 - luma;
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t* in = src + (y0 + y) * src_pitch + x0 * 2;
+        uint32_t* out = reinterpret_cast<uint32_t*>(dst + y * dst_pitch);
+        for (uint32_t x = 0; x < w; x += 2, in += 4) {
+            out[x] = Argb(in[luma], in[chroma], in[chroma + 2]);
+            out[x + 1] = Argb(in[luma + 2], in[chroma], in[chroma + 2]);
+        }
+    }
+    gpu::MarkDirty(g_overlay);
+    return true;
+}
+
+}  // namespace
+
+// (surface, source rectangle, destination rectangle, color key on, color key): shown over the whole frame. Presented
+// here too, as a movie player's frames can come with no swap
+HLE_STDCALL(D3DDevice_UpdateOverlay, 5) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    // titles wait for a vertical blank after the one kept here before the next update
+    if (kDevOverlayFlip != xdk::kUnknown && XDK_CDevice_VBlankCount != xdk::kUnknown) {
+        SetDev(kDevOverlayFlip, Dev(XDK_CDevice_VBlankCount));
+    }
+    if (kDevOverlaySurface != xdk::kUnknown) SetDev(kDevOverlaySurface, a[0]);
+    if (!a[0] || !a[1] || !ConvertOverlay(a[0], a[1])) return 0;
+    g_overlay_on = true;
+    if (g_backend) g_backend->Present(SurfaceOf(g_overlay));
+    return 0;
+}
+// the library's never reads its argument: it only turns the overlay off, an update turns it on
+HLE_STDCALL(D3DDevice_EnableOverlay, 1) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    g_overlay_on = false;
+    return 0;
+}
+// the front buffer, read back at the guest size and at the host's, is kept for the next instance after a quick reboot,
+// which may fade from it at its first frames
 HLE_STDCALL(D3DDevice_PersistDisplay, 0) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     uint32_t front = g_buffers[0], size = R32(front + 0x10);
     uint32_t pitch = ((size >> 24 & 0xFF) + 1) * 64, height = (size >> 12 & 0xFFF) + 1, bytes = pitch * height;
     uint32_t data = mem::VirtualFromPhysical(R32(front + 4));
-    if (g_backend) g_backend->Sync(data, bytes);
+    if (g_backend) {
+        kernel::HostPicture host;
+        if (g_backend->ReadPicture(data, host)) kernel::SetHostDisplay(std::move(host));
+        g_backend->Sync(data, bytes);
+    }
     kernel::SavePersistedDisplay(R32(front), R32(front + 0xC), size, HostPtr(data), bytes);
     LOGI("d3d: PersistDisplay, %u bytes", bytes);
     return 0;
@@ -697,6 +855,13 @@ HLE_STDCALL(D3DDevice_SetGammaRamp, 2) {
             std::memcpy(HostPtr(kDevice + XDK_CDevice_GammaRamps + slot * sizeof(ramp)), ramp, sizeof(ramp));
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     if (g_backend) g_backend->SetGamma(ramp);
+    return 0;
+}
+
+// (miniport, ramp): the vertical blank's own load, which an inlined SetGammaRamp may call at once
+HLE_STDCALL(CMiniport_LoadGammaRamp, 2) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (g_backend) g_backend->SetGamma(static_cast<const uint8_t*>(HostPtr(a[1])));
     return 0;
 }
 
@@ -786,6 +951,7 @@ static uint32_t SwapFrame() {
         }
         app::FinishHandover();
     }
+    app::WaitForFocus();
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     g_presents++;
     // the kept display is shown until the title presents its own
@@ -799,7 +965,8 @@ static uint32_t SwapFrame() {
         }
     }
     Walk(Dev(kDevPush));  // reports asked for at the end of the frame
-    if (g_backend) g_backend->Present(SurfaceOf(g_buffers[1]));
+    // the overlay covers the frame buffer while it is on
+    if (g_backend) g_backend->Present(SurfaceOf(g_overlay_on ? g_overlay : g_buffers[1]));
     g_state.anchors.fill({});
     app::Pace();
     // like the XDK, the surfaces stay put and their memory rotates: titles keep back buffer pointers and copy its data
@@ -825,8 +992,10 @@ HLE_STDCALL(D3DDevice_Present, 4) {
 
 HLE_STDCALL(D3DDevice_Clear, 6) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
-    const uint8_t* rects = a[0] && a[1] ? static_cast<const uint8_t*>(HostPtr(a[1])) : nullptr;
-    if (g_backend) g_backend->Clear(g_state, a[0], rects, a[2], a[3], ArgF(a, 4), a[5]);
+    uint32_t count = a[0];
+    const uint8_t* rects = count && a[1] ? static_cast<const uint8_t*>(HostPtr(a[1])) : nullptr;
+    if (gpu::g_render_hooks) rects = gpu::g_render_hooks->TitleClear(g_state, count, rects);
+    if (g_backend) g_backend->Clear(g_state, count, rects, a[2], a[3], ArgF(a, 4), a[5]);
     return 0;
 }
 
@@ -850,12 +1019,15 @@ HLE_STDCALL(D3DDevice_CopyRects, 5) {
 }
 
 HLE_STDCALL(D3DDevice_SetViewport, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
-    uint32_t v = a[0];
-    // null keeps the stored viewport, as the library does
-    if (v) g_state.viewport = {R32(v), R32(v + 4), R32(v + 8), R32(v + 12), GF(v + 16), GF(v + 20)};
-    g_state.scissor_count = 0;
-    UpdateViewportConstants();
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        uint32_t v = a[0];
+        // null keeps the stored viewport, as the library does
+        if (v) g_state.viewport = {R32(v), R32(v + 4), R32(v + 8), R32(v + 12), GF(v + 16), GF(v + 20)};
+        g_state.scissor_count = 0;
+        UpdateViewportConstants();
+    }
+    if (HAS(D3D_UpdateProjectionViewport)) GUEST_CALL(D3D_UpdateProjectionViewport, ctx, {});
     return 0;
 }
 
@@ -929,20 +1101,19 @@ COMPLEX_STATE(RopZRead, gpu::kRsRopZRead)
 COMPLEX_STATE(DoNotCullUncompressed, gpu::kRsDoNotCullUncompressed)
 
 HLE_STDCALL(D3DDevice_SetTextureState_TexCoordIndex, 2) {
-    g_state.tss[a[0] & 3][gpu::kTssTexCoordIndex] = a[1];
-    W32(kTextureState + ((a[0] & 3) * kStageStates + gpu::kTssTexCoordIndex) * 4, a[1]);
+    SetComplexTexture(a[0], gpu::kTssTexCoordIndex, a[1]);
     return 0;
 }
 HLE_STDCALL(D3DDevice_SetTextureState_BumpEnv, 3) {
-    if (a[1] >= gpu::kTssBumpEnvMat00 && a[1] <= gpu::kTssBumpEnvLOffset) g_state.tss[a[0] & 3][a[1]] = a[2];
+    if (a[1] >= gpu::kTssBumpEnvMat00 && a[1] <= gpu::kTssBumpEnvLOffset) SetComplexTexture(a[0], a[1], a[2]);
     return 0;
 }
 HLE_STDCALL(D3DDevice_SetTextureState_BorderColor, 2) {
-    g_state.tss[a[0] & 3][gpu::kTssBorderColor] = a[1];
+    SetComplexTexture(a[0], gpu::kTssBorderColor, a[1]);
     return 0;
 }
 HLE_STDCALL(D3DDevice_SetTextureState_ColorKeyColor, 2) {
-    g_state.tss[a[0] & 3][gpu::kTssColorKeyColor] = a[1];
+    SetComplexTexture(a[0], gpu::kTssColorKeyColor, a[1]);
     return 0;
 }
 HLE_STDCALL(D3DDevice_SetTextureStageStateNotInline, 3) {
@@ -956,12 +1127,16 @@ HLE_STDCALL(D3DDevice_SetTextureStageStateNotInline, 3) {
 
 // the XDK's transform types: view 0, projection 1, texture 2-5, world 6-9; the renderer keeps Direct3D 8's numbers
 // (view 2, projection 3, texture 16, world 256). The device copy is what GetTransform reads.
+constexpr uint32_t kProjection = 1;
+
 HLE_STDCALL(D3DDevice_SetTransform, 2) {
     uint32_t t = a[0];
     if (t >= 10) return 0;
     std::memcpy(HostPtr(kDevice + kDevTransforms + t * 64), HostPtr(a[1]), 64);
     uint32_t pc = t < 2 ? t + 2 : t < 6 ? t + 14 : t + 250;
     std::memcpy(g_state.transforms[pc].data(), HostPtr(a[1]), 64);
+    // the library's projection times viewport matrix, which titles read for their own vertex programs
+    if (t == kProjection && HAS(D3D_UpdateProjectionViewport)) GUEST_CALL(D3D_UpdateProjectionViewport, ctx, {});
     return 0;
 }
 
@@ -978,6 +1153,7 @@ float ProjectionFarW(const float* m) {
 // their own vertex programs' screen transform
 HLE_STDCALL(D3DDevice_GetProjectionViewportMatrix, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    g_state.reads_viewport_matrix = 1;
     const auto& v = g_state.viewport;
     float hw = v.w * 0.5f;
     float hh = v.h * 0.5f;
@@ -1117,12 +1293,14 @@ HLE_STDCALL(D3DDevice_CreateVertexShader, 4) {
         for (uint32_t i = 0; i < n * 4; i++) vs->program.push_back(R32(func + 4 + i * 4));
     }
     gpu::ParseDeclaration(*vs);
-    // guest object fields titles read: DOOM 3 sizes its program slots from the instruction count
+    // guest object fields titles read: they size their program slots from the instruction count
     constexpr uint32_t kObjectRefs = 0x0;
     constexpr uint32_t kObjectInstructions = 0x8;
-    uint32_t rec = mem::AllocSystem(16, 16);
+    constexpr uint32_t kObjectInstructions3911 = 0x10;
+    uint32_t rec = mem::AllocSystem(32, 16);
     W32(rec + kObjectRefs, 1);
     W32(rec + kObjectInstructions, uint32_t(vs->program.size() / 4));
+    W32(rec + kObjectInstructions3911, uint32_t(vs->program.size() / 4));
     vs->handle = rec | 1;
     g_vs[vs->handle] = vs;
     W32(out, vs->handle);
@@ -1307,7 +1485,17 @@ void ApplyShaderInputs(uint32_t handle, gpu::VertexShader& vs) {
     vs.stream_stride = it->second->stream_stride;
 }
 
-// one shader object per program and input layout; handle 0 keeps the bound shader's inputs
+// one shader object per program and input layout
+std::shared_ptr<gpu::VertexShader> KeptShader(gpu::VertexShader vs) {
+    uint64_t key = gpu::Hash(vs.program.data(), vs.program.size() * 4);
+    key = gpu::Hash(vs.inputs.data(), sizeof(vs.inputs), key);
+    key = gpu::Hash(vs.stream_stride.data(), sizeof(vs.stream_stride), key);
+    auto& kept = g_selected[key];
+    if (!kept) kept = std::make_shared<gpu::VertexShader>(std::move(vs));
+    return kept;
+}
+
+// the program at a slot; handle 0 keeps the bound shader's inputs
 std::shared_ptr<gpu::VertexShader> SelectedShader(uint32_t handle, uint32_t slot) {
     gpu::VertexShader vs;
     vs.program = ProgramAt(slot);
@@ -1318,12 +1506,21 @@ std::shared_ptr<gpu::VertexShader> SelectedShader(uint32_t handle, uint32_t slot
         vs.inputs = g_state.vs->inputs;
         vs.stream_stride = g_state.vs->stream_stride;
     }
-    uint64_t key = gpu::Hash(vs.program.data(), vs.program.size() * 4);
-    key = gpu::Hash(vs.inputs.data(), sizeof(vs.inputs), key);
-    key = gpu::Hash(vs.stream_stride.data(), sizeof(vs.stream_stride), key);
-    auto& kept = g_selected[key];
-    if (!kept) kept = std::make_shared<gpu::VertexShader>(std::move(vs));
-    return kept;
+    return KeptShader(std::move(vs));
+}
+
+// the bound shader's program with SetVertexShaderInput's layout, looked up again when either changes
+std::shared_ptr<gpu::VertexShader> InputShader() {
+    std::shared_ptr<gpu::VertexShader> bound = g_state.vs_handle & 1 ? g_state.vs : nullptr;
+    if (g_vertex_input.made && g_vertex_input.bound == bound) return g_vertex_input.made;
+    gpu::VertexShader vs = g_vertex_input.layout;
+    if (bound) {
+        vs.program = bound->program;
+        vs.program_type = bound->program_type;
+    }
+    g_vertex_input.bound = bound;
+    g_vertex_input.made = KeptShader(std::move(vs));
+    return g_vertex_input.made;
 }
 }  // namespace
 
@@ -1360,6 +1557,36 @@ HLE_STDCALL(D3DDevice_SelectVertexShader, 2) {
     if (handle) g_state.vs_handle = handle;
     return 0;
 }
+
+// D3DSTREAM_INPUT
+constexpr uint32_t kStreamInputBuffer = 0;
+constexpr uint32_t kStreamInputStride = 4;
+constexpr uint32_t kStreamInputOffset = 8;
+constexpr uint32_t kStreamInputBytes = 12;
+
+// (handle, count, stream inputs): draws read these streams with the handle's inputs until a call with handle 0
+HLE_STDCALL(D3DDevice_SetVertexShaderInput, 3) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    Walk(Dev(kDevPush));  // primitives pushed before it keep the old inputs
+    uint32_t handle = a[0];
+    uint32_t count = handle ? std::min(a[1], kInputRegisters) : 0;
+    auto old = g_vertex_input.streams;
+    g_vertex_input = {};
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t input = a[2] + i * kStreamInputBytes;
+        gpu::State::Stream& stream = g_vertex_input.streams[i];
+        stream.vb = R32(input + kStreamInputBuffer);
+        stream.stride = R32(input + kStreamInputStride);
+        stream.offset = R32(input + kStreamInputOffset);
+        AddRef(ctx, stream.vb);
+    }
+    for (const auto& stream : old) Release(ctx, stream.vb);
+    if (!handle) return 0;
+    g_vertex_input.on = true;
+    ApplyShaderInputs(handle, g_vertex_input.layout);
+    return 0;
+}
+
 HLE_STDCALL(D3DDevice_SetShaderConstantMode, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     g_own_constants = a[0] & 0x10;  // D3DSCM_NORESERVEDCONSTANTS
@@ -1387,7 +1614,10 @@ HLE_STDCALL(D3DDevice_DeletePixelShader, 1) {
 HLE_STDCALL(D3DDevice_SetPixelShader, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     g_state.ps = nullptr;
-    if (!a[0]) return 0;
+    if (!a[0]) {
+        SetSimple(gpu::kMPsCombinerCount, 0);  // back to the fixed function stages
+        return 0;
+    }
     auto it = g_ps.find(a[0]);
     if (it != g_ps.end()) {
         g_state.ps = it->second;
@@ -1439,11 +1669,46 @@ HLE_STDCALL(D3DDevice_SetPixelShaderConstant, 3) {
 
 // drawing
 
+namespace {
+// the render hooks' changes to a draw, put back as this goes
+struct HookedDraw {
+    explicit HookedDraw(std::vector<uint32_t>* vertices = nullptr, uint32_t stride = 0) {
+        if (gpu::g_render_hooks) kept = gpu::g_render_hooks->TitleDraw(g_state, vertices, stride);
+        if (!kept && gpu::g_calls) gpu::g_calls.Add("draw left out by the game's hooks");
+    }
+    ~HookedDraw() {
+        if (gpu::g_render_hooks) gpu::g_render_hooks->TitleDrawn(g_state);
+    }
+    bool kept = true;
+};
+
+// a vertex buffer draw takes SetVertexShaderInput's streams and inputs, put back as this goes
+struct InputDraw {
+    InputDraw() {
+        if (!g_vertex_input.on) return;
+        vs = std::exchange(g_state.vs, InputShader());
+        handle = std::exchange(g_state.vs_handle, g_state.vs_handle | 1);
+        streams = std::exchange(g_state.streams, g_vertex_input.streams);
+    }
+    ~InputDraw() {
+        if (!g_vertex_input.on) return;
+        g_state.vs = std::move(vs);
+        g_state.vs_handle = handle;
+        g_state.streams = streams;
+    }
+    std::shared_ptr<gpu::VertexShader> vs;
+    uint32_t handle = 0;
+    decltype(gpu::State::streams) streams{};
+};
+}  // namespace
+
 HLE_STDCALL(D3DDevice_DrawVertices, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));  // a visibility test begun since the last draw counts this one
     SyncDeferred();
-    if (g_backend) g_backend->Draw(g_state, a[0], a[1], a[2], nullptr);
+    InputDraw input;
+    HookedDraw draw;
+    if (g_backend && draw.kept) g_backend->Draw(g_state, a[0], a[1], a[2], nullptr);
     return 0;
 }
 
@@ -1452,7 +1717,9 @@ HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
     Walk(Dev(kDevPush));
     SyncDeferred();
     const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
-    if (g_backend) g_backend->Draw(g_state, a[0], 0, a[1], indices);
+    InputDraw input;
+    HookedDraw draw;
+    if (g_backend && draw.kept) g_backend->Draw(g_state, a[0], 0, a[1], indices);
     return 0;
 }
 
@@ -1466,6 +1733,7 @@ uint32_t g_up_ring = 0, g_up_pos = 0, g_up_header = 0, g_up_fence[2] = {};
 uint32_t UpVertices(const void* src, uint32_t bytes) {
     if (!g_up_ring) {
         g_up_ring = mem::AllocContiguous(kUpRing, 0, 0xFFFFFFFF, 0x1000);
+        mem::LeaveOut(kUpRing);
         g_up_header = mem::AllocSystem(20);
         std::memset(HostPtr(g_up_header), 0, 20);
         W32(g_up_header, 1);  // a vertex buffer, one reference
@@ -1485,10 +1753,26 @@ uint32_t UpVertices(const void* src, uint32_t bytes) {
 }
 
 void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride, const uint16_t* indices = nullptr) {
-    if (!g_backend || !count || !stride) return;
+    if (!g_backend) return;
+    if (!count || !stride) {
+        if (gpu::g_calls) gpu::g_calls.Add("draw prim %u left out, %u vertices of %u bytes", prim, count, stride);
+        return;
+    }
     SyncDeferred();
     // indexed: count is of indices, the ring takes the vertices up to the highest one
     uint32_t used = indices ? *std::max_element(indices, indices + count) + 1u : count;
+    if (gpu::g_calls && used * stride > kUpHalf) {
+        gpu::g_calls.Add("next draw's vertices cut from %u to %u bytes", used * stride, kUpHalf);
+    }
+    // the hooks edit a copy
+    static std::vector<uint32_t> edited;
+    if (gpu::g_render_hooks) {
+        edited.resize((size_t(used) * stride + 3) / 4);
+        std::memcpy(edited.data(), vertices, size_t(used) * stride);
+    }
+    HookedDraw draw(&edited, stride);
+    if (!draw.kept) return;
+    if (gpu::g_render_hooks) vertices = edited.data();
     auto stream = g_state.streams[0];
     g_state.streams[0] = {UpVertices(vertices, used * stride), stride};
     g_backend->Draw(g_state, prim, 0, count, reinterpret_cast<const uint8_t*>(indices));
@@ -1512,6 +1796,8 @@ namespace {
 uint32_t g_im_prim = 0, g_im_mask = 0;  // open primitive, slots it wrote
 float* const g_im_attr = g_state.attr[0].data();  // 16 slots of x y z w, kept after the primitive
 std::vector<float> g_im_vertices;       // every slot per vertex
+std::vector<uint32_t> g_im_array;       // or whole vertices in the bound format
+constexpr uint32_t kInlineArray = 0x1818;
 
 // visibility tests: depth passing pixels are counted while enabled, a report gets the count since the clear,
 // at a physical address in the first 16 MB
@@ -1521,6 +1807,19 @@ void ApplyVisibilityMethod(uint32_t m, uint32_t v) {
     if (!g_backend) return;
     if (m == gpu::kMClearReport) g_backend->ClearReport();
     if (m == gpu::kMGetReport) g_backend->GetReport(mem::VirtualFromPhysical(v & kReportAddressMask));
+}
+
+// a primitive whose vertices came as an inline array, in the bound vertex format
+void DrawInline(uint32_t prim, const std::vector<uint32_t>& vertices) {
+    InputDraw input;
+    uint32_t stride = VertexBytes();
+    uint32_t bytes = uint32_t(vertices.size()) * 4;
+    if (stride && bytes % stride == 0) {
+        DrawUp(prim, bytes / stride, vertices.data(), stride);
+        return;
+    }
+    LOG_FIRST(8, "d3d: pushed primitive %u dropped, %u bytes of vertices of %u", prim, bytes, stride);
+    if (gpu::g_calls) gpu::g_calls.Add("pushed draw prim %u left out, %u bytes of vertices of %u", prim, bytes, stride);
 }
 
 // draws the open primitive: the slots it wrote are FLOAT4 inputs of the bound program, or of the fixed pipeline
@@ -1533,7 +1832,16 @@ void EndPrimitive() {
     static std::vector<float> packed;
     uint32_t prim = g_im_prim, count = uint32_t(g_im_vertices.size() / 64), handle = g_state.vs_handle;
     g_im_prim = 0;
-    if (!prim || !count) return;
+    if (!prim) return;
+    if (!g_im_array.empty()) {
+        DrawInline(prim, g_im_array);
+        g_im_array.clear();
+        return;
+    }
+    if (!count) {
+        if (gpu::g_calls) gpu::g_calls.Add("immediate draw prim %u left out, no vertices", prim);
+        return;
+    }
     if (!(handle & 1) && (handle & 0xE) == 4) LOG_FIRST(1, "d3d: pretransformed immediate mode vertices are not supported");
     auto bound = g_state.vs, from = handle & 1 ? bound : nullptr;
     Made& m = made[{from.get(), g_im_mask}];
@@ -1572,9 +1880,13 @@ bool ApplyImmediate(uint32_t m, uint32_t v) {
             g_im_prim = v;
             g_im_mask = 0;
             g_im_vertices.clear();
+            g_im_array.clear();
         } else {
             EndPrimitive();
         }
+        return true;
+    } else if (m == kInlineArray) {
+        if (g_im_prim) g_im_array.push_back(v);
         return true;
     } else if (m >= 0x1880 && m < 0x1900) {  // 2 floats, z = 0 and w = 1
         a += (m - 0x1880) / 8 * 4;
@@ -1648,7 +1960,7 @@ bool ApplyProgramStart(uint32_t m, uint32_t v) {
     return true;
 }
 
-// reads the commands pushed since the last call: vertex data between a begin and an end is drawn, visibility tests
+// reads the commands pushed since the last call: vertices between a begin and an end are drawn, visibility tests
 // are run, constants and program starts are stored, the rest is skipped
 void Walk(uint32_t end) {
     if (!g_walk || end < g_walk || end > g_scratch_push + g_scratch_size) return;
@@ -1656,7 +1968,10 @@ void Walk(uint32_t end) {
         // count in bits 18 to 28, bit 30 keeps the method for every value
         uint32_t head = R32(p), method = head & 0x1FFC, n = (head >> 18) & 0x7FF;
         p += 4;
-        if ((head & 0xA0030003) || n * 4 > end - p) break;  // anything but a method header
+        if ((head & 0xA0030003) || n * 4 > end - p) {  // anything but a method header
+            if (gpu::g_calls) gpu::g_calls.Add("pushed commands stop at %08X, %u bytes left out", head, end - p);
+            break;
+        }
         for (uint32_t i = 0; i < n; i++, p += 4) {
             uint32_t m = head & 0x40000000 ? method : method + i * 4;
             uint32_t v = R32(p);
@@ -1691,41 +2006,24 @@ HLE_STDCALL(D3DDevice_BeginPush, 1) {
     return g_push_begin;
 }
 
-// a primitive whose vertices came as an inline array, in the bound vertex format
-static void DrawInline(uint32_t prim, const std::vector<uint32_t>& vertices) {
-    if (vertices.empty()) return;
-    uint32_t stride = VertexBytes();
-    uint32_t bytes = uint32_t(vertices.size()) * 4;
-    if (stride && bytes % stride == 0) DrawUp(prim, bytes / stride, vertices.data(), stride);
-    else LOG_FIRST(8, "d3d: EndPush primitive %u dropped, %u bytes of vertices of %u", prim, bytes, stride);
-}
-
 static void RunCommands(uint32_t begin, uint32_t end) {
-    constexpr uint32_t kBeginEnd = 0x17FC, kInlineArray = 0x1818;
     // vertex array offsets and formats, then index elements and draw arrays up to the inline array
     constexpr uint32_t kArrayOffsets = 0x1720, kArrayFormatsEnd = 0x17A0, kArrayDraws = 0x1800;
-    static std::vector<uint32_t> vertices;
-    uint32_t prim = 0;
     for (uint32_t p = begin; begin && p + 4 <= end;) {
         // count in bits 18 to 28, bit 30 keeps the method for every value
         uint32_t head = R32(p), method = head & 0x1FFC, n = (head >> 18) & 0x7FF;
         p += 4;
         if ((head & 0xA0030003) || n * 4 > end - p) {  // anything but a method header
             LOG_FIRST(8, "d3d: pushed commands stop at %08X, %u bytes before the end", head, end - p);
+            if (gpu::g_calls) gpu::g_calls.Add("pushed commands stop at %08X, %u bytes left out", head, end - p);
             break;
         }
         for (uint32_t i = 0; i < n; i++, p += 4) {
             uint32_t m = head & 0x40000000 ? method : method + i * 4, v = R32(p);
             ApplyVisibilityMethod(m, v);
-            if (m == kInlineArray) {
-                if (prim) vertices.push_back(v);
-            } else if (m == kBeginEnd) {
-                if (!v && prim) DrawInline(prim, vertices);
-                prim = v;
-                vertices.clear();
-                ApplyImmediate(m, v);
-            } else if ((m >= kArrayOffsets && m < kArrayFormatsEnd) || (m >= kArrayDraws && m < kInlineArray)) {
+            if ((m >= kArrayOffsets && m < kArrayFormatsEnd) || (m >= kArrayDraws && m < kInlineArray)) {
                 LOG_FIRST(16, "d3d: pushed commands draw from vertex arrays (method %04X), which is not run", m);
+                if (gpu::g_calls) gpu::g_calls.Add("pushed vertex array method %04X %08X left out", m, v);
             } else if (!ApplyConstant(m, v) && !ApplyImmediate(m, v) && m >> 2 < g_state.simple.size()) {
                 SetSimple(m, v);
             }
@@ -1748,6 +2046,7 @@ HLE_STDCALL(D3DDevice_RunPushBuffer, 2) {
     uint32_t data = R32(a[0] + 4), size = R32(a[0] + 12);
     LOG_FIRST(8, "d3d: RunPushBuffer %08X, %u bytes, first command %08X", data, size, size ? R32(data) : 0);
     if (a[1]) LOG_FIRST(1, "d3d: RunPushBuffer fixups are not applied");
+    if (gpu::g_calls) gpu::g_calls.Add("run push buffer %08X, %u bytes", data, size);
     Walk(Dev(kDevPush));
     if (size >= 4) RunCommands(data, data + size - 4);
     return 0;
@@ -1794,6 +2093,7 @@ HLE_STDCALL(D3DDevice_Begin, 1) {
     g_im_prim = a[0];
     g_im_mask = 0;
     g_im_vertices.clear();
+    g_im_array.clear();
     SetDev(XDK_CDevice_Flags, Dev(XDK_CDevice_Flags) | 0x800);
     return 0;
 }

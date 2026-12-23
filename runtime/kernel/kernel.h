@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -172,7 +173,14 @@ void RunDpcs(X86Context& ctx);
 void InitKernelData();
 void InitSignatureKeys();                                // XboxSignatureKey from the XBE certificate
 void MigrateSaveSignatures(const std::string& data_dir);  // saves signed with the old zero key
+// return addresses found in the stack's first words, the cheapest way to place a guest event
+struct StackEntry {
+    uint32_t offset;  // from esp
+    uint32_t returns_to;
+};
+std::vector<StackEntry> GuestStack(const X86Context& ctx, int words);
 void LogGuestStack(X86Context& ctx, int words);
+void WriteState(const std::filesystem::path& dir);  // F3: threads.txt, memory.txt and memory.bin
 X86Context& CurrentContext();
 ThreadRef CreateThread(uint32_t stack_size, uint32_t tls_size, uint32_t system_routine, uint32_t start_routine,
                        uint32_t start_context, bool suspended);
@@ -184,6 +192,7 @@ void SuspendPoint();           // blocks the current thread while it is suspende
 bool RunApcs(Thread& t);
 void QueueApc(Thread& t, uint32_t routine, uint32_t a1, uint32_t a2, uint32_t a3);
 std::vector<ThreadRef> Threads();
+std::vector<ObjectRef> WaitsOn(const Thread& t);  // what its kernel wait blocks on, empty while it runs
 
 // files
 void MountDefaults(const std::string& game_dir, const std::string& data_dir);
@@ -203,6 +212,15 @@ extern std::string g_launch_file;
 // The display a title keeps up through a quick reboot (D3DDevice_PersistDisplay): its front buffer goes to a file
 // beside launch.bin, and the next instance finds it as a surface at AvGetSavedDataAddress.
 void SavePersistedDisplay(uint32_t common, uint32_t format, uint32_t size, const void* pixels, uint32_t bytes);
+// the same frame at the size the host drew it, BGRA rows without padding
+struct HostPicture {
+    uint32_t w = 0;
+    uint32_t h = 0;
+    std::vector<uint8_t> px;
+};
+void SetHostDisplay(HostPicture picture);  // goes along with the next SavePersistedDisplay
+// the previous instance's picture when these guest pixels are the display it kept, else null; render thread
+const HostPicture* KeptHostDisplay(const void* pixels, uint32_t pitch, uint32_t w, uint32_t h);
 uint32_t SavedDataAddress();
 void SetSavedDataAddress(uint32_t surface);
 // one bit of note carried with the kept display to the next instance

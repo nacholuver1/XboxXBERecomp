@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <functional>
 
 namespace mem {
 
@@ -25,6 +26,8 @@ uint8_t* Base();
 bool Commit(uint32_t va, uint32_t size);
 void Decommit(uint32_t va, uint32_t size);
 bool IsCommitted(uint32_t va);
+// the runs of committed pages in address order, physical memory once; none goes before it returns
+void EachCommitted(const std::function<void(uint32_t va, uint32_t size)>& run);
 
 // user virtual space, NTSTATUS results
 uint32_t AllocateVirtual(uint32_t& base, uint32_t& size, uint32_t type, uint32_t protect);
@@ -52,5 +55,7 @@ struct Stats {
     uint32_t total_pages, available_pages, virtual_committed, contiguous_used, system_used;
 };
 Stats Query();
+// guest memory only this runtime uses; Query leaves it out, or a full game sees less free than on the console
+void LeaveOut(uint32_t size);
 
 }  // namespace mem

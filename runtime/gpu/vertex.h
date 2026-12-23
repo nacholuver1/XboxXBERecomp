@@ -42,6 +42,7 @@ struct Assembled {
     bool pretransformed = false;    // FVF XYZRHW
     float x_min = 0, x_max = 0;     // pretransformed: the screen x range of the draw's vertices
     float y_min = 0, y_max = 0;
+    uint64_t mesh = 0;              // the same for every pass over the same vertices
     uint64_t decode = 0;            // VertexDecode per register, 4 bits each
     std::array<VertexElement, 16> elements{};
     std::array<VertexBuffer, 16> buffers{};

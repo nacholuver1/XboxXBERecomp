@@ -12,7 +12,7 @@
 
 #include "app/app.h"
 #include "core/log.h"
-#include "gpu/ext.h"
+#include "gpu/capture.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 
@@ -60,10 +60,14 @@ constexpr uint32_t kZAlways = 0x207;
 constexpr float kEqualNudge = 1.0f / 1024;  // of a pixel's depth, over the two transforms' rounding
 constexpr float kEqualSlope = 1.0f / 16;  // of a console pixel, the console's position grid
 
-// An EQUAL pass that only tests, after a first pass another transform path drew: the depths never match bit for bit
-bool LooseEqual(const State& s, bool fixed_transform) {
+// An EQUAL pass that only tests, after a first pass another transform path drew: the depths never match bit for bit.
+// Programs over programs do match, and EQUAL then skips the texels the first pass's alpha test cut out
+bool LooseEqual(const State& s, const Assembled& a, const TargetBase& ds) {
     bool tests = s.rs[kRsZEnable] && SimpleState(s, kMZFunc) == kZEqual && !SimpleState(s, kMZWriteEnable);
-    return tests && !fixed_transform;
+    bool program = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
+    if (program && ScreenPositions(s) && !ReadsViewportOffset(s.vs->program)) return false;  // see FixedKey::screen
+    bool other_path = program ? !ds.program_depth && !ds.program_meshes.contains(a.mesh) : a.pretransformed;
+    return tests && other_path;
 }
 
 bool OffsetsPolygons(const State& s, Topology topology) {
@@ -234,12 +238,6 @@ Perf g_perf;
 // F3 always captures: under XBE_CAPTURE_DIR when set, captures beside the exe otherwise
 bool CaptureOn() { return true; }
 
-namespace {
-std::filesystem::path CaptureRoot() {
-    return diag::CaptureDir().empty() ? std::filesystem::path("captures") : diag::CaptureDir();
-}
-}  // namespace
-
 float Bits(uint32_t v) {
     float f;
     std::memcpy(&f, &v, 4);
@@ -396,17 +394,29 @@ uint32_t SimpleState(const State& s, uint32_t method) {
     return s.simple[method >> 2];
 }
 
+// no depth test can reject its pixels
+static bool Untested(const State& s) {
+    return !s.rs[kRsZEnable] || SimpleState(s, kMZFunc) == kZAlways;
+}
+
+// a menu cut into pieces, a few quads in one draw: QuadHlsl keeps lines out of the seams, one quad at a time
+bool QuadsOneByOne(const State& s, uint32_t prim, uint32_t count) {
+    constexpr uint32_t kQuadList = 8;
+    constexpr uint32_t kMostVertices = 32;  // longer lists are text, its letters don't touch
+    return prim == kQuadList && count > kQuadVertices && count <= kMostVertices && s.textures[0] && Untested(s);
+}
+
 DrawShaders ClassifyShaders(const State& s, const Assembled& a, uint32_t count) {
     DrawShaders sh;
     // a shader made from a declaration alone (no program) is the fixed function pipeline on those inputs
     sh.prog = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
     // up to a quad no depth test can reject: it may be a pass over the whole target, see QuadHlsl; points never are
     bool points = a.topology == Topology::Points;
-    bool untested = !s.rs[kRsZEnable] || SimpleState(s, kMZFunc) == kZAlways;
-    sh.quad = count <= kQuadVertices && untested && !points;
+    sh.quad = count <= kQuadVertices && Untested(s) && !points;
     sh.fixed_transform = !sh.prog && !a.pretransformed;
     sh.sprite = points && sh.prog && s.rs[kRsPointSpriteEnable];
     if (!sh.prog) sh.fk = MakeFixedKey(s);
+    if (g_shader_hooks) sh.variant = g_shader_hooks->VertexVariant(s);
     return sh;
 }
 
@@ -422,10 +432,13 @@ uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh) {
     if (sh.quad) vkey ^= kQuadSalt;
     if (sh.sprite) vkey ^= kSpriteSalt;
     if (!sh.prog) vkey = Hash(&sh.fk, sizeof(sh.fk), vkey);
+    if (sh.variant) vkey = Hash(&sh.variant, sizeof(sh.variant), vkey);
     return vkey;
 }
 
-std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh) {
+namespace {
+
+std::string ConsoleVertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh) {
     if (sh.prog) {
         std::string src = VertexProgramHlsl(s.vs->program, a.regs, a.decode);
         // without c-37 the positions are the console's own, half a pixel right and down of every other draw here
@@ -433,6 +446,13 @@ std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh
         return sh.sprite ? SpriteSizeHlsl(std::move(src)) : src;
     }
     return FixedVertexHlsl(a.regs, a.pretransformed, a.decode, sh.fk);
+}
+
+}  // namespace
+
+std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh) {
+    std::string src = ConsoleVertexHlsl(s, a, sh);
+    return sh.variant ? g_shader_hooks->Vertex(std::move(src), sh.variant) : src;
 }
 
 void KeyBlend(const State& s, PsoKey& k) {
@@ -445,6 +465,20 @@ void KeyBlend(const State& s, PsoKey& k) {
     uint32_t cw = SimpleState(s, kMColorWriteEnable);
     // console ARGB bytes to Direct3D RGBA bits
     k.wmask = ((cw >> 16) & 1) | ((cw >> 8) & 1) << 1 | (cw & 1) << 2 | ((cw >> 24) & 1) << 3;
+}
+
+bool PlainCopy(const State& s) {
+    bool tests_depth = s.zs.header && s.rs[kRsZEnable];
+    return !s.ps && !SimpleState(s, kMBlendEnable) && !tests_depth;
+}
+
+void LatchDepthPath(TargetBase& ds, bool program, const Assembled& a) {
+    if (program) {
+        ds.program_meshes.insert(a.mesh);
+    } else {
+        ds.program_depth = false;
+        ds.program_meshes.erase(a.mesh);
+    }
 }
 
 void KeyDepthStencil(const State& s, const Assembled& a, const TargetBase* ds, PsoKey& k) {
@@ -467,10 +501,9 @@ void KeyDepthStencil(const State& s, const Assembled& a, const TargetBase* ds, P
     // LooseEqual: in front or level passes, nudged toward the camera by kEqualNudge (FillDepthConstants) and this
     // slope. A rasterizer bias is no use: it grows with the polygon's nearest corner, and a wall that starts by the
     // camera then lights the pipes in front of its far end
-    bool program = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
-    if (LooseEqual(s, !program && !a.pretransformed)) {
+    if (ds && LooseEqual(s, a, *ds)) {
         k.zfunc = kZLessEqual;
-        k.zslope = kEqualSlope * (ds ? float(ds->w) / ds->gw : 1.0f);
+        k.zslope = kEqualSlope * float(ds->w) / ds->gw;
     }
 }
 
@@ -479,6 +512,14 @@ void KeyRasterizer(const State& s, const Assembled& a, PsoKey& k) {
     k.cull = cull != 0 && a.topology == Topology::Triangles;
     k.ccw = cull == kCullCw;  // culling clockwise leaves counter clockwise as the front
     k.fill = s.rs[kRsFillMode];
+}
+
+PsoKey RedrawKey(PsoKey k, DXGI_FORMAT fmt) {
+    k.has_rt = k.samples = 1;
+    k.rtfmt = fmt;
+    k.wmask = 0xF;
+    k.has_ds = k.zen = k.zwrite = k.sten = k.blend = 0;
+    return k;
 }
 
 // table mode none under a vertex program: oFog is the blend factor, passed on as linear fog from 1 to 0
@@ -554,6 +595,23 @@ void FillTransformConstants(const State& s, GuestExtent size, DrawConstants& c) 
     float vpm[16] = {sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, v.max_z - v.min_z, 0, ox, oy, v.min_z, 1};
     float full[16];
     MatMul(wvp, vpm, full);
+    if (ScreenPositions(s)) {
+        // GetProjectionViewportMatrix's, multiplied in the order the title does, for the same bits
+        float hw = v.w * 0.5f;
+        float hh = v.h * 0.5f;
+        float screen[16] = {hw, 0, 0, 0, 0, -hh, 0, 0, 0, 0, (v.max_z - v.min_z) * s.zscale, 0, hw + v.x, hh + v.y,
+                            v.min_z * s.zscale, 1};
+        const float* p = s.transforms[kTsProjection].data();
+        float w_scale = 1.0f / ProjectionWRange(p).far_w * s.zscale;
+        float projection[16];
+        MatMul(p, screen, projection);
+        for (float& f : projection) f *= w_scale;
+        MatMul(wv, projection, full);
+        // the fog depth is scaled with the rest
+        c.fog[0] *= w_scale;
+        c.fog[1] *= w_scale;
+        c.fog[2] /= w_scale;
+    }
     Transpose(full, c.wvp);
     Transpose(wv, c.wv);
     // normals take the inverse transpose of the upper 3x3
@@ -580,15 +638,17 @@ void FillLightConstants(const State& s, const FixedKey& fk, DrawConstants& c) {
 void FillDepthConstants(const State& s, const DrawShaders& sh, const PsoKey& k, DrawConstants& c) {
     bool offset = OffsetsPolygons(s, Topology(k.topo));
     float units = offset ? Bits(SimpleState(s, kMDepthOffset)) : 0;
-    if (LooseEqual(s, sh.fixed_transform)) c.zparams[3] = kEqualNudge;
+    bool loose = k.zfunc == kZLessEqual && SimpleState(s, kMZFunc) == kZEqual;
+    if (loose) c.zparams[3] = kEqualNudge;
     if (s.rs[kRsZEnable] != kZUseW) {
         c.zparams[2] = units / s.zscale;
         return;
     }
-    WRange r = DrawWRange(s, sh.prog);
+    bool screen = sh.prog || (sh.fixed_transform && sh.fk.screen);  // clip w in buffer units
+    WRange r = DrawWRange(s, screen);
     c.zparams[0] = r.near_w / (r.far_w - r.near_w);
     c.zparams[1] = r.far_w;
-    c.zparams[2] = sh.prog ? units : units * r.far_w / s.zscale;
+    c.zparams[2] = screen ? units : units * r.far_w / s.zscale;
 }
 
 // A small draw whose every float2 input lies in 0..1: sprites, HUD pieces, text, full screen passes. The console's
@@ -885,12 +945,8 @@ void CaptureShader(CaptureLog& cap, const char* kind, uint64_t key, const std::s
 }  // namespace
 
 void StartCapture(CaptureLog& cap) {
-    SYSTEMTIME tm;
-    GetLocalTime(&tm);
-    char stamp[32];
-    snprintf(stamp, sizeof(stamp), "%02u%02u%02u", tm.wHour, tm.wMinute, tm.wSecond);
     std::error_code ec;
-    cap.dir = std::filesystem::weakly_canonical(app::ExeDir() / CaptureRoot() / stamp, ec);
+    cap.dir = g_capture_dir.empty() ? CaptureFolder() : g_capture_dir;
     std::filesystem::create_directories(cap.dir, ec);
     cap.file = _wfopen((cap.dir / "frame.txt").c_str(), L"w");
     cap.i = cap.rt = 0;
@@ -940,7 +996,7 @@ void WriteBmp(const CaptureLog& cap, const char* name, const std::vector<uint8_t
     fclose(f);
 }
 
-app::Renderer Renderer(app::Renderer setting) { return g_extension ? app::Renderer::D3D12 : setting; }
+app::Renderer Renderer(app::Renderer setting) { return setting; }
 
 std::unique_ptr<Backend> CreateRenderer(app::Renderer setting) {
     switch (Renderer(setting)) {
@@ -1034,9 +1090,43 @@ const HdrDisplay& HdrWatch::Update() {
 
 bool HdrOn() { return g_hdr_on; }
 
+namespace {
+
+// Machado 2009 simulation at full severity, then Fidaner's daltonize, which moves the difference the eye loses into
+// channels it still sees. Protanopia, deuteranopia, tritanopia
+constexpr float kColourBlindSimulate[3][9] = {
+    {0.152286f, 1.052583f, -0.204868f, 0.114503f, 0.786281f, 0.099216f, -0.003882f, -0.048116f, 1.051998f},
+    {0.367322f, 0.860646f, -0.227968f, 0.280085f, 0.672501f, 0.047413f, -0.011820f, 0.042940f, 0.968881f},
+    {1.255528f, -0.076749f, -0.178779f, -0.078411f, 0.930809f, 0.147602f, 0.004733f, 0.691367f, 0.303900f},
+};
+constexpr float kColourBlindShift[3][9] = {
+    {0, 0, 0, 0.7f, 1, 0, 0.7f, 0, 1},
+    {0, 0, 0, 0.7f, 1, 0, 0.7f, 0, 1},
+    {1, 0, 0.7f, 0, 1, 0.7f, 0, 0, 0},
+};
+
+// identity + shift * (identity - simulate); false when the setting is off
+bool ColourBlindMatrix(float m[9]) {
+    uint32_t mode = std::min(app::Get().colour_blind, 3u);
+    if (!mode) return false;
+    const float* sim = kColourBlindSimulate[mode - 1];
+    const float* shift = kColourBlindShift[mode - 1];
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) {
+            float lost = 0;
+            for (int k = 0; k < 3; k++) lost += shift[r * 3 + k] * (float(k == c) - sim[k * 3 + c]);
+            m[r * 3 + c] = float(r == c) + lost;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
 bool FrameColour(float rows[12]) {
     float m[9];
-    if (!app::kGame.frame_colour || !app::kGame.frame_colour(m)) return false;
+    auto matrix = app::kGame.frame_colour ? app::kGame.frame_colour : ColourBlindMatrix;
+    if (!matrix(m)) return false;
     for (int r = 0; r < 3; r++) {
         for (int c = 0; c < 3; c++) rows[r * 4 + c] = m[r * 3 + c];
         rows[r * 4 + 3] = 1;
