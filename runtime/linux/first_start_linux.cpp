@@ -221,11 +221,19 @@ bool LoadRecipe(const fs::path& dir, Recipe& r, std::string& why) {
     return true;
 }
 
-std::string Expand(std::string s, const Recipe& r, const fs::path& gen) {
-    for (auto& [from, to] : {std::pair<const char*, std::string>{"$RECIPE", r.dir.string()}, {"$GEN", gen.string()}}) {
-        for (size_t at; (at = s.find(from)) != std::string::npos;) s.replace(at, std::strlen(from), to);
+// $RECIPE and $GEN replaced in one pass: the inserted paths are literal text, never searched again
+std::string Expand(const std::string& s, const Recipe& r, const fs::path& gen) {
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        if (s.compare(i, 7, "$RECIPE") == 0) {
+            out += r.dir.string();
+            i += 7;
+        } else if (s.compare(i, 4, "$GEN") == 0) {
+            out += gen.string();
+            i += 4;
+        } else out += s[i++];
     }
-    return s;
+    return out;
 }
 
 // ---- processes -----------------------------------------------------------------------------------------------------
@@ -253,9 +261,12 @@ pid_t Start(const std::vector<std::string>& argv, int log_fd, const fs::path& cw
     return pid;
 }
 
+// the exit status of pid; -1 when the wait itself failed or reported another process
 int Wait(pid_t pid) {
     int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    pid_t got;
+    while ((got = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+    if (got != pid) return -1;
     return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
 }
 
@@ -337,12 +348,41 @@ uint64_t AvailableRam() {
     return 0;
 }
 
+// the memory the compile jobs may use: the host's available memory, capped by the cgroup limit when there is one
+// (containers: /proc/meminfo shows the host's), minus what the cgroup already uses; 0 when unknown
+uint64_t MemoryBudget() {
+    uint64_t ram = AvailableRam();
+    auto num = [](const char* path, uint64_t& v) {
+        std::ifstream f(path);
+        std::string t;
+        if (!(f >> t) || t == "max" || t.empty() || t[0] < '0' || t[0] > '9') return false;
+        v = std::strtoull(t.c_str(), nullptr, 10);
+        return true;
+    };
+    uint64_t limit = 0, used = 0;
+    bool have = num("/sys/fs/cgroup/memory.max", limit);
+    if (have) num("/sys/fs/cgroup/memory.current", used);
+    else if ((have = num("/sys/fs/cgroup/memory/memory.limit_in_bytes", limit)))
+        num("/sys/fs/cgroup/memory/memory.usage_in_bytes", used);
+    if (have && limit < (1ull << 60)) {
+        uint64_t room = limit > used ? limit - used : 0;
+        ram = ram ? std::min(ram, room) : room;
+    }
+    return ram;
+}
+
 // ---- the build -----------------------------------------------------------------------------------------------------
 
 std::string LogTail(const fs::path& log, size_t bytes) {
-    std::string all;
-    ReadFile(log, all);
-    return all.size() > bytes ? all.substr(all.size() - bytes) : all;
+    std::ifstream f(log, std::ios::binary | std::ios::ate);
+    if (!f) return {};
+    std::streamoff size = f.tellg();
+    std::streamoff from = size > std::streamoff(bytes) ? size - std::streamoff(bytes) : 0;
+    f.seekg(from);
+    std::string out(size_t(size - from), '\0');
+    f.read(out.data(), std::streamsize(out.size()));
+    out.resize(size_t(f.gcount()));
+    return out;
 }
 
 // the stamp: the inputs of the executable. The compiler line only counts when a compiler is at hand (a player may
@@ -439,10 +479,14 @@ void Build(const Recipe& r, const fs::path& bindir, const fs::path& cxx, const s
         h << "extern const char kImageSha1[] = \"" << xbe_sha1 << "\";\n";
         jobs.push_back({gen / "xbe_hash.cpp", gen / "xbe_hash.o"});
     }
-    uint64_t ram = AvailableRam();
+    uint64_t ram = MemoryBudget();
     int n_jobs = std::max(1, Cores() - 1);
+    if (const char* j = std::getenv("CS_BUILD_JOBS")) {  // 1..64, still capped by memory below
+        int want = std::atoi(j);
+        if (want >= 1 && want <= 64) n_jobs = want;
+        else std::fprintf(stderr, "warning: CS_BUILD_JOBS=%s ignored (1 to 64)\n", j);
+    }
     if (ram) n_jobs = int(std::min<uint64_t>(n_jobs, std::max<uint64_t>(1, ram / kJobBytes)));
-    if (const char* j = std::getenv("CS_BUILD_JOBS")) n_jobs = std::max(1, std::atoi(j));
     Progress(0.08, "Compiling the game code (" + std::to_string(jobs.size()) + " parts, " + std::to_string(n_jobs) + " at a time)");
 
     std::vector<std::string> base = {cxx.string()};
@@ -468,6 +512,7 @@ void Build(const Recipe& r, const fs::path& bindir, const fs::path& cxx, const s
         pid_t p = waitpid(-1, &st, 0);
         if (p < 0) {
             if (errno == EINTR) continue;
+            if (failed.empty()) failed = std::string("waiting for the compiler failed: ") + std::strerror(errno);
             break;
         }
         auto it = running.find(p);
@@ -475,7 +520,12 @@ void Build(const Recipe& r, const fs::path& bindir, const fs::path& cxx, const s
         Job& j = jobs[it->second];
         running.erase(it);
         if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
-            fs::rename(j.obj.string() + ".tmp", j.obj, ec);
+            std::error_code rec;
+            fs::rename(j.obj.string() + ".tmp", j.obj, rec);
+            if (rec) {
+                if (failed.empty()) failed = "cannot store " + j.obj.filename().string() + ": " + rec.message();
+                continue;
+            }
             done++;
             Progress(0.08 + 0.84 * double(done) / double(jobs.size()),
                      "Compiling the game code (" + std::to_string(done) + " of " + std::to_string(jobs.size()) + ")");
@@ -483,7 +533,12 @@ void Build(const Recipe& r, const fs::path& bindir, const fs::path& cxx, const s
             failed = "the compiler failed on " + j.src.filename().string();
         }
     }
-    if (!failed.empty()) Fail(failed + ":\n" + LogTail(g_log, 1500));
+    if (failed.empty() && done != jobs.size()) failed = "the compile stopped early (" + std::to_string(done) + " of " + std::to_string(jobs.size()) + " parts)";
+    if (!failed.empty()) {
+        for (auto& [p, idx] : running) kill(p, SIGTERM);
+        for (auto& [p, idx] : running) Wait(p);
+        Fail(failed + ":\n" + LogTail(g_log, 1500));
+    }
 
     // 3. the link: the runtime's objects, the generated ones, SDL
     Progress(0.93, "Linking the game");
@@ -507,7 +562,15 @@ void Build(const Recipe& r, const fs::path& bindir, const fs::path& cxx, const s
 
     // the stamp, last
     fs::path stamp = code / "stamp";
-    std::ofstream(stamp.string() + ".tmp", std::ios::binary) << stamp_text;
+    {
+        std::ofstream o(stamp.string() + ".tmp", std::ios::binary);
+        o << stamp_text;
+        o.close();
+        if (!o) {
+            fs::remove(stamp.string() + ".tmp", ec);
+            Fail("cannot write the stamp in " + code.string());
+        }
+    }
     fs::rename(stamp.string() + ".tmp", stamp, ec);
     if (ec) Fail("cannot write the stamp: " + ec.message());
     Progress(1.0, "The game is ready");

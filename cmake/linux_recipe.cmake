@@ -23,7 +23,7 @@ list(FILTER objs EXCLUDE REGEX "^$")
 
 set(R ${OUT}/recipe)
 file(MAKE_DIRECTORY ${OUT} ${R})
-file(REMOVE_RECURSE ${R}/objs ${R}/libs ${R}/runtime)   # our own output folders, rebuilt below
+file(REMOVE_RECURSE ${R}/objs ${R}/libs ${R}/runtime ${R}/xdk)   # our own output folders, rebuilt below
 file(MAKE_DIRECTORY ${R}/objs ${R}/libs ${R}/runtime/cpu ${R}/config)
 
 file(COPY_FILE ${in_driver} ${OUT}/crimsonskies ONLY_IF_DIFFERENT)
