@@ -1,0 +1,606 @@
+// Linux first start: `crimsonskies --game <iso | default.xbe | folder> [game options]`.
+//
+// The release carries no game code. This small program (no SDL, no Vulkan, no recompiled code in it) is what a player
+// starts: it finds the game's default.xbe, checks it is a release this build supports, and makes the game's own
+// executable from it the first time (and again whenever the xbe, the runtime or the compiler changed):
+//   1. xbe_recomp translates the xbe to C++ (a few seconds);
+//   2. the system clang++ compiles the generated parts in parallel with the flags of recipe/recipe.txt;
+//   3. clang++ links them with the runtime's object files shipped in recipe/objs into <data>/gamecode/<game exe>
+//      (a plain executable: no PIC, no shared object, nothing exported).
+// Then it execs that executable with the game path and the options it was given. A stamp file written last says which
+// inputs the executable was made from; a start that finds it current goes straight to the exec.
+//
+// It writes only in the data folder (runtime/linux/paths_linux.h). Progress goes to stdout as RecompLauncher's
+// `progress <0-1> <text>` lines, the compiler's output to <data>/gamecode/build.log. Exit status: 0 when the game
+// ran and ended well (the game's own status otherwise), 1 on any failure here, with the reason on stderr.
+#include <fcntl.h>
+#include <sched.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/file.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "kernel/crypto.h"
+#include "kernel/disc.h"
+#include "linux/paths_linux.h"
+
+extern char** environ;
+
+namespace fs = std::filesystem;
+
+// paths_linux.cpp asks for the folder of the executable (portable.txt, last-resort data folder)
+namespace app {
+fs::path ExeDir() {
+    std::error_code ec;
+    fs::path p = fs::read_symlink("/proc/self/exe", ec);
+    return ec ? fs::path(".") : p.parent_path();
+}
+}  // namespace app
+
+namespace {
+
+constexpr const char* kStampMagic = "crimsonskies-first-start 1";
+constexpr uint64_t kNeedBytes = 700ull << 20;  // generated sources 118 MB + objects 15 MB + the executable, with room
+constexpr uint64_t kJobBytes = 512ull << 20;   // the compile budget per job, as the Windows build
+
+fs::path g_log;  // build.log, once the folder exists
+
+void Progress(double v, const std::string& text) {
+    std::printf("progress %.3f %s\n", v, text.c_str());
+    std::fflush(stdout);
+}
+
+[[noreturn]] void Fail(const std::string& why) {
+    std::fprintf(stderr, "Crimson Skies first start failed: %s\n", why.c_str());
+    if (!g_log.empty() && fs::exists(g_log)) std::fprintf(stderr, "Log: %s\n", g_log.c_str());
+    std::fflush(stderr);
+    std::exit(1);
+}
+
+std::string Hex(const uint8_t* d, size_t n) {
+    std::string s;
+    for (size_t i = 0; i < n; i++) {
+        s += "0123456789abcdef"[d[i] >> 4];
+        s += "0123456789abcdef"[d[i] & 15];
+    }
+    return s;
+}
+
+std::string Sha1(const uint8_t* data, size_t len) {
+    alignas(8) uint8_t ctx[128];
+    uint8_t digest[20];
+    crypto::ShaInit(ctx);
+    crypto::ShaUpdate(ctx, data, len);
+    crypto::ShaFinal(ctx, digest);
+    return Hex(digest, 20);
+}
+
+std::string Sha1(const std::string& s) { return Sha1(reinterpret_cast<const uint8_t*>(s.data()), s.size()); }
+
+bool ReadFile(const fs::path& p, std::string& out) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return false;
+    out.assign(std::istreambuf_iterator<char>(f), {});
+    return true;
+}
+
+std::string FileSha1(const fs::path& p) {
+    std::string d;
+    return ReadFile(p, d) ? Sha1(d) : std::string();
+}
+
+std::string Lower(std::string s) {
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z') c = char(c + 32);
+    return s;
+}
+
+std::vector<std::string> Split(const std::string& s, char sep) {
+    std::vector<std::string> out;
+    std::stringstream ss(s);
+    for (std::string item; std::getline(ss, item, sep);)
+        if (!item.empty()) out.push_back(item);
+    return out;
+}
+
+// ---- the game ------------------------------------------------------------------------------------------------------
+
+// The xbe of the game at `path`: an image, the xbe itself, or a folder holding either (a loose default.xbe first).
+bool LoadXbe(const fs::path& path, std::vector<uint8_t>& xbe, std::string& where, std::string& why) {
+    std::error_code ec;
+    auto from_iso = [&](const fs::path& iso) {
+        kernel::Disc disc;
+        std::string err;
+        if (!disc.Open(iso, err)) {
+            why = iso.string() + " is not an Xbox disc image (" + err + ")";
+            return false;
+        }
+        if (!disc.Load("default.xbe", xbe)) {
+            why = iso.string() + " has no default.xbe";
+            return false;
+        }
+        where = iso.string();
+        return true;
+    };
+    auto from_file = [&](const fs::path& f) {
+        std::ifstream in(f, std::ios::binary);
+        if (!in) {
+            why = "cannot read " + f.string();
+            return false;
+        }
+        xbe.assign(std::istreambuf_iterator<char>(in), {});
+        where = f.string();
+        return true;
+    };
+    auto is_iso = [](const fs::path& p) { return Lower(p.extension().string()) == ".iso"; };
+    if (fs::is_directory(path, ec)) {
+        std::vector<fs::path> isos;
+        for (auto& e : fs::directory_iterator(path, ec)) {
+            if (!e.is_regular_file(ec)) continue;
+            if (Lower(e.path().filename().string()) == "default.xbe") return from_file(e.path());
+            if (is_iso(e.path())) isos.push_back(e.path());
+        }
+        std::sort(isos.begin(), isos.end());
+        for (auto& iso : isos)
+            if (from_iso(iso)) return true;
+        if (isos.empty()) why = path.string() + " holds no default.xbe and no .iso";
+        return false;
+    }
+    if (!fs::is_regular_file(path, ec)) {
+        why = path.string() + " does not exist";
+        return false;
+    }
+    if (is_iso(path)) return from_iso(path);
+    if (Lower(path.filename().string()) == "default.xbe") return from_file(path);
+    why = path.string() + " is neither a disc image (.iso), a default.xbe nor a folder";
+    return false;
+}
+
+// ---- the recipe ----------------------------------------------------------------------------------------------------
+
+struct Recipe {
+    fs::path dir;
+    std::string text;  // recipe.txt as read
+    std::map<std::string, std::string> one;
+    std::vector<std::string> cflags, lflags, objs, libs, syslibs;
+    std::map<std::string, std::string> gen_sha1;
+};
+
+bool LoadRecipe(const fs::path& dir, Recipe& r, std::string& why) {
+    r.dir = dir;
+    if (!ReadFile(dir / "recipe.txt", r.text)) {
+        why = "the recipe " + (dir / "recipe.txt").string() + " is missing (an incomplete installation)";
+        return false;
+    }
+    std::stringstream ss(r.text);
+    for (std::string line; std::getline(ss, line);) {
+        if (line.empty() || line[0] == '#') continue;
+        size_t sp = line.find(' ');
+        if (sp == std::string::npos) continue;
+        std::string k = line.substr(0, sp), v = line.substr(sp + 1);
+        if (k == "cflag") r.cflags.push_back(v);
+        else if (k == "lflag") r.lflags.push_back(v);
+        else if (k == "obj") r.objs.push_back(v);
+        else if (k == "lib") r.libs.push_back(v);
+        else if (k == "syslib") r.syslibs.push_back(v);
+        else if (k == "gen_file_sha1") {
+            size_t s2 = v.find(' ');
+            if (s2 != std::string::npos) r.gen_sha1[v.substr(0, s2)] = v.substr(s2 + 1);
+        } else r.one[k] = v;
+    }
+    for (const char* k : {"version", "game_exe", "host_id", "xdk_id"})
+        if (!r.one.count(k)) {
+            why = std::string("recipe.txt has no ") + k;
+            return false;
+        }
+    if (r.objs.empty() || r.cflags.empty()) {
+        why = "recipe.txt lists no objects or flags";
+        return false;
+    }
+    for (auto& o : r.objs)
+        if (!fs::exists(dir / o)) {
+            why = "recipe object missing: " + (dir / o).string();
+            return false;
+        }
+    return true;
+}
+
+std::string Expand(std::string s, const Recipe& r, const fs::path& gen) {
+    for (auto& [from, to] : {std::pair<const char*, std::string>{"$RECIPE", r.dir.string()}, {"$GEN", gen.string()}}) {
+        for (size_t at; (at = s.find(from)) != std::string::npos;) s.replace(at, std::strlen(from), to);
+    }
+    return s;
+}
+
+// ---- processes -----------------------------------------------------------------------------------------------------
+
+// starts argv (a full path in argv[0]) with stdout and stderr on log_fd, in cwd when not empty; -1 when it cannot
+pid_t Start(const std::vector<std::string>& argv, int log_fd, const fs::path& cwd, bool low_priority) {
+    std::vector<char*> av;
+    for (auto& a : argv) av.push_back(const_cast<char*>(a.c_str()));
+    av.push_back(nullptr);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    int null_in = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    posix_spawn_file_actions_adddup2(&fa, null_in, 0);
+    if (log_fd >= 0) {
+        posix_spawn_file_actions_adddup2(&fa, log_fd, 1);
+        posix_spawn_file_actions_adddup2(&fa, log_fd, 2);
+    }
+    if (!cwd.empty()) posix_spawn_file_actions_addchdir_np(&fa, cwd.c_str());
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, argv[0].c_str(), &fa, nullptr, av.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(null_in);
+    if (rc != 0) return -1;
+    if (low_priority) setpriority(PRIO_PROCESS, static_cast<id_t>(pid), 19);
+    return pid;
+}
+
+int Wait(pid_t pid) {
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+}
+
+// the output of `argv` (stdout and stderr), "" when it did not run or failed
+std::string Capture(const std::vector<std::string>& argv, const fs::path& tmp) {
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return {};
+    pid_t pid = Start(argv, fd, {}, false);
+    close(fd);
+    std::string out;
+    if (pid > 0 && Wait(pid) == 0) ReadFile(tmp, out);
+    std::error_code ec;
+    fs::remove(tmp, ec);
+    return out;
+}
+
+// ---- the compiler --------------------------------------------------------------------------------------------------
+
+fs::path OnPath(const std::string& name) {
+    if (name.find('/') != std::string::npos) return access(name.c_str(), X_OK) == 0 ? fs::path(name) : fs::path();
+    const char* path = std::getenv("PATH");
+    for (auto& dir : Split(path ? path : "", ':')) {
+        fs::path c = fs::path(dir) / name;
+        std::error_code ec;
+        if (fs::is_regular_file(c, ec) && access(c.c_str(), X_OK) == 0) return c;
+    }
+    return {};
+}
+
+// $CXX, else clang++ (then clang++-20 .. 16) on PATH. Returns the path and its first version line; Fail()s with the
+// advice for the player when there is none usable. `required` false: a missing compiler returns empty instead.
+fs::path FindCompiler(std::string& version_line, const fs::path& tmp, bool required) {
+    std::vector<std::string> names;
+    const char* cxx = std::getenv("CXX");
+    if (cxx && *cxx) names.push_back(cxx);
+    else {
+        names.push_back("clang++");
+        for (int v = 20; v >= 16; v--) names.push_back("clang++-" + std::to_string(v));
+    }
+    std::string problem;
+    for (auto& n : names) {
+        fs::path p = OnPath(n);
+        if (p.empty()) continue;
+        std::string out = Capture({p.string(), "--version"}, tmp);
+        size_t at = out.find("clang version ");
+        if (at == std::string::npos) {
+            problem = p.string() + " is not clang (the recompiled code needs clang 16 or newer; gcc cannot build it)";
+            continue;
+        }
+        int major = std::atoi(out.c_str() + at + 14);
+        if (major < 16) {
+            problem = p.string() + " is clang " + std::to_string(major) + ", the game needs clang 16 or newer";
+            continue;
+        }
+        version_line = out.substr(0, out.find('\n'));
+        return p;
+    }
+    if (!required) return {};
+    Fail(problem.empty() ? "no C++ compiler found. Install clang (version 16 or newer, for example the package "
+                           "'clang'), or set CXX to a clang++ and start again. The game's code is built on this "
+                           "computer from your own game files, once."
+                         : problem + ". Install clang 16 or newer, or set CXX to it, and start again.");
+}
+
+int Cores() {
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof set, &set) == 0) return std::max(1, CPU_COUNT(&set));
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? int(n) : 1;
+}
+
+uint64_t AvailableRam() {
+    std::ifstream f("/proc/meminfo");
+    for (std::string k, unit; f >> k;) {
+        uint64_t kb;
+        f >> kb >> unit;
+        if (k == "MemAvailable:") return kb << 10;
+    }
+    return 0;
+}
+
+// ---- the build -----------------------------------------------------------------------------------------------------
+
+std::string LogTail(const fs::path& log, size_t bytes) {
+    std::string all;
+    ReadFile(log, all);
+    return all.size() > bytes ? all.substr(all.size() - bytes) : all;
+}
+
+// the stamp: the inputs of the executable. The compiler line only counts when a compiler is at hand (a player may
+// remove it after the first start; the built executable does not need it).
+std::string StampText(const Recipe& r, const std::string& xbe_sha1, const fs::path& bindir, const std::string& compiler) {
+    std::string s = std::string(kStampMagic) + "\n";
+    s += "version " + r.one.at("version") + "\n";
+    s += "xbe " + xbe_sha1 + "\n";
+    s += "host " + r.one.at("host_id") + "\n";
+    s += "xdk " + r.one.at("xdk_id") + "\n";
+    s += "recipe " + Sha1(r.text) + "\n";
+    s += "recomp " + FileSha1(bindir / "xbe_recomp") + "\n";
+    s += "config " + FileSha1(r.dir / "config" / "game.toml") + "\n";
+    s += "compiler " + compiler + "\n";
+    return s;
+}
+
+bool StampMatches(const std::string& have, const std::string& want, bool compare_compiler) {
+    if (compare_compiler) return have == want;
+    auto strip = [](const std::string& s) {
+        size_t at = s.find("compiler ");
+        return at == std::string::npos ? s : s.substr(0, at);
+    };
+    return strip(have) == strip(want);
+}
+
+void RemoveGenerated(const fs::path& gen) {
+    std::error_code ec;
+    if (!fs::is_directory(gen, ec)) return;
+    for (auto& e : fs::directory_iterator(gen, ec)) {
+        std::string ext = e.path().extension().string(), name = e.path().filename().string();
+        if (e.is_regular_file(ec) &&
+            (ext == ".cpp" || ext == ".h" || ext == ".o" || ext == ".tmp" || ext == ".def" || ext == ".txt" ||
+             name == "default.xbe"))
+            fs::remove(e.path(), ec);
+    }
+    fs::remove(gen, ec);  // only when empty
+}
+
+struct Job {
+    fs::path src, obj;
+};
+
+void Build(const Recipe& r, const fs::path& bindir, const fs::path& cxx, const std::vector<uint8_t>& xbe,
+           const std::string& xbe_sha1, bool retail, const fs::path& code, const std::string& stamp_text,
+           const fs::path& exe) {
+    std::error_code ec;
+    fs::path gen = code / "gen";
+    fs::path recomp = bindir / "xbe_recomp";
+    if (access(recomp.c_str(), X_OK) != 0) Fail("xbe_recomp is missing next to this program (" + recomp.string() + ")");
+    if (!r.one.count("xdk_id") || !fs::is_directory(r.dir / "xdk", ec)) Fail("the recipe's xdk folder is missing");
+
+    int log_fd = open(g_log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (log_fd < 0) Fail("cannot write " + g_log.string());
+
+    // 1. the translation
+    Progress(0.02, "Translating the game code");
+    RemoveGenerated(gen);
+    fs::create_directories(gen, ec);
+    fs::path xbe_file = gen / "default.xbe";
+    {
+        std::ofstream o(xbe_file, std::ios::binary);
+        o.write(reinterpret_cast<const char*>(xbe.data()), std::streamsize(xbe.size()));
+        if (!o) Fail("cannot write " + xbe_file.string());
+    }
+    std::string head = "== xbe_recomp " + xbe_sha1 + "\n";
+    if (write(log_fd, head.data(), head.size()) < 0) {}
+    pid_t pid = Start({recomp.string(), (r.dir / "config" / "game.toml").string(), xbe_file.string(), gen.string(), "--xdk",
+                       (r.dir / "xdk").string()},
+                      log_fd, code, true);
+    if (pid < 0 || Wait(pid) != 0) Fail("the recompiler (xbe_recomp) failed:\n" + LogTail(g_log, 1500));
+    fs::remove(xbe_file, ec);
+    for (auto& [name, want] : r.gen_sha1) {
+        std::string got = FileSha1(gen / name);
+        if (got == want) continue;
+        std::string msg = "the recompiler wrote a different " + name + " than this build was made against";
+        if (retail) Fail(msg + " (the runtime and the recompiler are out of step)");
+        std::fprintf(stderr, "warning: %s (a non-retail xbe; going on)\n", msg.c_str());
+    }
+
+    // 2. the generated parts, in parallel
+    std::vector<Job> jobs;
+    for (auto& e : fs::directory_iterator(gen, ec)) {
+        std::string n = e.path().filename().string();
+        if (e.path().extension() == ".cpp" && (n.rfind("x86_recomp.", 0) == 0 || n == "x86_func_mapping.cpp"))
+            jobs.push_back({e.path(), fs::path(e.path()).replace_extension(".o")});
+    }
+    if (jobs.empty()) Fail("the recompiler wrote no code");
+    std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) {  // biggest first: the long ones start early
+        return fs::file_size(a.src) > fs::file_size(b.src);
+    });
+    {
+        std::ofstream h(gen / "xbe_hash.cpp");
+        h << "extern const char kImageSha1[] = \"" << xbe_sha1 << "\";\n";
+        jobs.push_back({gen / "xbe_hash.cpp", gen / "xbe_hash.o"});
+    }
+    uint64_t ram = AvailableRam();
+    int n_jobs = std::max(1, Cores() - 1);
+    if (ram) n_jobs = int(std::min<uint64_t>(n_jobs, std::max<uint64_t>(1, ram / kJobBytes)));
+    if (const char* j = std::getenv("CS_BUILD_JOBS")) n_jobs = std::max(1, std::atoi(j));
+    Progress(0.08, "Compiling the game code (" + std::to_string(jobs.size()) + " parts, " + std::to_string(n_jobs) + " at a time)");
+
+    std::vector<std::string> base = {cxx.string()};
+    for (auto& f : r.cflags) base.push_back(Expand(f, r, gen));
+    std::map<pid_t, size_t> running;
+    size_t next = 0, done = 0;
+    std::string failed;
+    while (done < jobs.size() && (failed.empty() || !running.empty())) {
+        while (failed.empty() && next < jobs.size() && int(running.size()) < n_jobs) {
+            std::vector<std::string> av = base;
+            av.insert(av.end(), {"-c", jobs[next].src.string(), "-o", jobs[next].obj.string() + ".tmp"});
+            std::string line = "== compile " + jobs[next].src.filename().string() + "\n";
+            if (write(log_fd, line.data(), line.size()) < 0) {}
+            pid_t p = Start(av, log_fd, {}, true);
+            if (p < 0) {
+                failed = "cannot start " + cxx.string();
+                break;
+            }
+            running[p] = next++;
+        }
+        if (running.empty()) break;
+        int st = 0;
+        pid_t p = waitpid(-1, &st, 0);
+        if (p < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        auto it = running.find(p);
+        if (it == running.end()) continue;
+        Job& j = jobs[it->second];
+        running.erase(it);
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+            fs::rename(j.obj.string() + ".tmp", j.obj, ec);
+            done++;
+            Progress(0.08 + 0.84 * double(done) / double(jobs.size()),
+                     "Compiling the game code (" + std::to_string(done) + " of " + std::to_string(jobs.size()) + ")");
+        } else if (failed.empty()) {
+            failed = "the compiler failed on " + j.src.filename().string();
+        }
+    }
+    if (!failed.empty()) Fail(failed + ":\n" + LogTail(g_log, 1500));
+
+    // 3. the link: the runtime's objects, the generated ones, SDL
+    Progress(0.93, "Linking the game");
+    std::vector<std::string> link = {cxx.string()};
+    for (auto& f : r.lflags) link.push_back(Expand(f, r, gen));
+    for (auto& o : r.objs) link.push_back((r.dir / o).string());
+    for (auto& j : jobs) link.push_back(j.obj.string());
+    for (auto& l : r.libs) link.push_back((r.dir / l).string());
+    for (auto& l : r.syslibs) link.push_back(l);
+    fs::path tmp_exe = exe.string() + ".tmp";
+    link.insert(link.end(), {"-o", tmp_exe.string()});
+    std::string line = "== link " + exe.filename().string() + "\n";
+    if (write(log_fd, line.data(), line.size()) < 0) {}
+    pid = Start(link, log_fd, {}, true);
+    if (pid < 0 || Wait(pid) != 0) Fail("the link failed:\n" + LogTail(g_log, 1500));
+    close(log_fd);
+    fs::rename(tmp_exe, exe, ec);
+    if (ec) Fail("cannot move the game into place: " + ec.message());
+    chmod(exe.c_str(), 0755);
+    RemoveGenerated(gen);
+
+    // the stamp, last
+    fs::path stamp = code / "stamp";
+    std::ofstream(stamp.string() + ".tmp", std::ios::binary) << stamp_text;
+    fs::rename(stamp.string() + ".tmp", stamp, ec);
+    if (ec) Fail("cannot write the stamp: " + ec.message());
+    Progress(1.0, "The game is ready");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string game;
+    bool rebuild = false, build_only = false;
+    std::vector<std::string> pass;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--game" && i + 1 < argc) game = argv[++i];
+        else if (a == "--rebuild") rebuild = true;
+        else if (a == "--build-only") build_only = true;
+        else if (a == "--help" || a == "-h") {
+            std::printf("usage: %s --game <disc image (.iso) | default.xbe | folder> [--rebuild] [--build-only] [game options]\n"
+                        "  Builds the game's code from your own files on the first start (needs clang 16 or newer),\n"
+                        "  then starts the game with the remaining options. --rebuild forces the build again,\n"
+                        "  --build-only stops after it.\n",
+                        argv[0]);
+            return 0;
+        } else pass.push_back(a);
+    }
+    if (game.empty()) {
+        std::fprintf(stderr, "Pass the game with --game <its disc image (.iso), default.xbe, or the folder holding it>.\n");
+        return 1;
+    }
+
+    fs::path bindir = app::ExeDir();
+    Recipe r;
+    std::string why;
+    if (!LoadRecipe(bindir / "recipe", r, why)) Fail(why);
+
+    // 1. the game: which xbe, and is it one this build supports
+    std::vector<uint8_t> xbe;
+    std::string where;
+    if (!LoadXbe(game, xbe, where, why)) Fail(why);
+    std::string sha = Sha1(xbe.data(), xbe.size());
+    std::vector<std::string> known = Split(CS_KNOWN_XBE_SHA1, ',');
+    if (std::find(known.begin(), known.end(), sha) == known.end()) {
+        std::string list;
+        for (auto& k : known) list += (list.empty() ? "" : ", ") + k;
+        Fail("the default.xbe in " + where + " (SHA-1 " + sha + ") is not a release this version supports (" + list +
+             "). Use the retail disc image of the original Xbox game.");
+    }
+    bool retail = !known.empty() && sha == known[0];
+
+    // 2. the stamp
+    fs::path code = linuxpaths::DataDir() / "gamecode";
+    std::error_code ec;
+    fs::create_directories(code, ec);
+    if (ec) Fail("cannot make " + code.string() + ": " + ec.message());
+    g_log = code / "build.log";
+    fs::path exe = code / r.one.at("game_exe");
+    fs::path stamp = code / "stamp";
+
+    int lock = open((code / "lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0) {
+        Progress(0.0, "Another first start is building the game; waiting for it");
+        flock(lock, LOCK_EX);
+    }
+
+    std::string compiler_line;
+    fs::path cxx = FindCompiler(compiler_line, code / "cxx-version.tmp", false);
+    std::string want = StampText(r, sha, bindir, cxx.empty() ? "" : compiler_line);
+    std::string have;
+    ReadFile(stamp, have);
+    bool current = !rebuild && access(exe.c_str(), X_OK) == 0 && StampMatches(have, want, !cxx.empty());
+    if (!current) {
+        if (cxx.empty()) cxx = FindCompiler(compiler_line, code / "cxx-version.tmp", true);  // fails with the advice
+        want = StampText(r, sha, bindir, compiler_line);
+        struct statvfs vfs;
+        if (statvfs(code.c_str(), &vfs) == 0 && uint64_t(vfs.f_bavail) * vfs.f_frsize < kNeedBytes)
+            Fail("not enough free space in " + code.string() + " (about 700 MB are needed while the game's code is built)");
+        fs::remove(stamp, ec);  // from here on no stamp until the build is whole
+        Progress(0.0, "Building the game's code from your game files (first start, a few minutes)");
+        Build(r, bindir, cxx, xbe, sha, retail, code, want, exe);
+    } else {
+        Progress(1.0, "The game's code is current");
+    }
+    if (lock >= 0) close(lock);
+    if (build_only) return 0;
+
+    // 3. the game
+    setenv("CS_APP_DIR", bindir.c_str(), 1);
+    std::vector<std::string> args = {exe.string(), game};
+    args.insert(args.end(), pass.begin(), pass.end());
+    std::vector<char*> av;
+    for (auto& a : args) av.push_back(const_cast<char*>(a.c_str()));
+    av.push_back(nullptr);
+    std::fflush(stdout);
+    execv(exe.c_str(), av.data());
+    Fail(std::string("cannot start ") + exe.string() + ": " + std::strerror(errno));
+}

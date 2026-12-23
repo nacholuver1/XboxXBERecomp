@@ -62,6 +62,7 @@ set(XBE_DXC_ROOT "$ENV{HOME}/tools/dxc-2025_07_14" CACHE PATH "the unpacked linu
 set(XBE_LINUX_EXCLUDE
     "/app/(main|panel|focus_pause|game_code|handover|settings|splash|system_info)\\.cpp$"
     "/linux/dxc_bridge\\.cpp$"
+    "/linux/first_start_linux\\.cpp$"
     "/core/input\\.cpp$"
     "/audio/xaudio2\\.cpp$"
     "/gpu/(d3d11|d3d12|leiasr|movies|spirv|texturedumper|xr)\\.cpp$")
@@ -107,10 +108,73 @@ function(add_xbe_image_linux target xbe)
     target_include_directories(${target}_dxc PRIVATE ${XBE_DXC_ROOT}/include)
     target_compile_definitions(${target}_dxc PRIVATE XBE_DXC_DEFAULT_DIR="${XBE_DXC_ROOT}/lib")
 
-    add_executable(${target} ${RUNTIME_SOURCES} ${host_sources} ${XBE_HASH} $<TARGET_OBJECTS:${target}_gen>
-        $<TARGET_OBJECTS:${target}_dxc>)
-    target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${XBE_SDK_DIR}/runtime
+    # everything but the generated code and the xbe hash is one object library (${target}_host): the first-start recipe
+    # ships its objects, the player's machine compiles only the generated parts and links them with these
+    add_library(${target}_host OBJECT ${RUNTIME_SOURCES} ${host_sources})
+    target_include_directories(${target}_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${XBE_SDK_DIR}/runtime
         ${XBE_SDK_DIR}/runtime/compat ${XBE_GEN_DIR})
-    target_compile_options(${target} PRIVATE -fno-strict-aliasing -include ${XBE_SDK_DIR}/runtime/compat/linux_prelude.h)
+    target_compile_options(${target}_host PRIVATE -fno-strict-aliasing
+        -include ${XBE_SDK_DIR}/runtime/compat/linux_prelude.h)
+    target_link_libraries(${target}_host PRIVATE Vulkan::Headers SDL3::SDL3-static)
+    add_executable(${target} ${XBE_HASH} $<TARGET_OBJECTS:${target}_host> $<TARGET_OBJECTS:${target}_gen>
+        $<TARGET_OBJECTS:${target}_dxc>)
     target_link_libraries(${target} PRIVATE pthread dl Vulkan::Headers SDL3::SDL3-static)
+
+    # the first-start driver and its recipe, see add_xbe_first_start_linux below
+    set(XBE_FIRST_START_SHA1 ${XBE_SHA1} ${XBE_EXTRA_SHA1})
+    set(XBE_FIRST_START_SHA1 ${XBE_FIRST_START_SHA1} PARENT_SCOPE)
+    set(XBE_FIRST_START_IMAGE ${target} PARENT_SCOPE)
+endfunction()
+
+# add_xbe_first_start_linux(<game exe name> <config.toml> [<xdk dir>]): after add_xbe_image_linux (and
+# -DXBE_BUILD_RECOMP=ON), the target ${image}_dist: a folder <build>/dist with what a player's copy ships, no generated
+# code in it:
+#   crimsonskies            the driver (runtime/linux/first_start_linux.cpp): finds the game, recompiles and compiles
+#                           it on first start, then runs <data>/gamecode/<game exe name>
+#   xbe_recomp              the recompiler
+#   recipe/recipe.txt       the compile and link recipe (flags, object list, hashes), written here from the targets
+#   recipe/objs, libs       the object files of the runtime, the game's hooks and the DXC bridge, and libSDL3.a
+#   recipe/runtime/cpu      the headers the generated code includes
+#   recipe/config, xdk      the recompiler's inputs
+# Variables: XBE_EXTRA_SHA1 (more xbe SHA-1s the build accepts, set before add_xbe_image_linux).
+function(add_xbe_first_start_linux game_exe config)
+    set(image ${XBE_FIRST_START_IMAGE})
+    if(NOT TARGET xbe_recomp)
+        message(FATAL_ERROR "the first-start driver needs -DXBE_BUILD_RECOMP=ON")
+    endif()
+    set(xdk ${ARGV2})
+    if(NOT xdk)
+        set(xdk ${CMAKE_CURRENT_SOURCE_DIR}/sdk/xdk)
+    endif()
+    string(REPLACE ";" "," known "${XBE_FIRST_START_SHA1}")
+    add_executable(${image}_start ${XBE_SDK_DIR}/runtime/linux/first_start_linux.cpp ${XBE_SDK_DIR}/runtime/linux/paths_linux.cpp
+        ${XBE_SDK_DIR}/runtime/kernel/disc.cpp ${XBE_SDK_DIR}/runtime/kernel/crypto.cpp)
+    target_include_directories(${image}_start PRIVATE ${XBE_SDK_DIR}/runtime ${XBE_SDK_DIR}/runtime/compat
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_options(${image}_start PRIVATE -include ${XBE_SDK_DIR}/runtime/compat/linux_prelude.h)
+    target_compile_definitions(${image}_start PRIVATE CS_KNOWN_XBE_SHA1="${known}" CS_GAME_EXE="${game_exe}"
+        CS_VERSION="${PROJECT_VERSION}")
+
+    # the recipe's input: absolute paths and flags (generator expressions), turned into recipe.txt by linux_recipe.cmake
+    set(in ${CMAKE_CURRENT_BINARY_DIR}/${image}_recipe_in.txt)
+    file(GENERATE OUTPUT ${in} CONTENT
+"version ${PROJECT_VERSION}
+game_exe ${game_exe}
+config ${config}
+xdk ${xdk}
+gen_dir ${XBE_GEN_DIR}
+runtime_cpu ${XBE_SDK_DIR}/runtime/cpu
+sdl_lib $<TARGET_FILE:SDL3::SDL3-static>
+xbe_recomp $<TARGET_FILE:xbe_recomp>
+driver $<TARGET_FILE:${image}_start>
+opt ${XBE_GEN_OPT}
+cxxflags ${CMAKE_CXX_FLAGS}
+objs $<JOIN:$<TARGET_OBJECTS:${image}_host>,;>
+objs $<JOIN:$<TARGET_OBJECTS:${image}_dxc>,;>
+")
+    add_custom_target(${image}_dist ALL
+        COMMAND ${CMAKE_COMMAND} -DIN=${in} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/dist
+            -P ${XBE_SDK_DIR}/cmake/linux_recipe.cmake
+        DEPENDS ${image}_start xbe_recomp ${image}_host ${image}_dxc
+        COMMENT "first-start folder (dist)")
 endfunction()
