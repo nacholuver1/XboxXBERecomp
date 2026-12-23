@@ -221,6 +221,7 @@ std::wstring HandoverEvent(unsigned long process) { return L"Handover-" + std::t
 
 void Relaunch(const char* exe) {
     LOGE("relaunch into %s is not supported on Linux yet", exe);
+    ::gpu::texturedumper::DrainPngWrites();
     logx::Flush();
     std::_Exit(0);
 }

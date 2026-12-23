@@ -124,15 +124,22 @@ std::vector<uint8_t> EncodePng(const std::vector<uint8_t>& bgra, uint32_t w, uin
 
 namespace {
 std::atomic<int> g_pending_writes{0};
+std::atomic<bool> g_closing{false};
 }
 
 // shutdown (kernel::Shutdown, Linux only): wait up to 10 s for the screenshot writers still running
 void DrainPngWrites() {
+    g_closing = true;  // later requests are dropped (WritePngAsync), so the count can only fall
     for (int i = 0; i < 1000 && g_pending_writes.load() > 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 }
 
 void WritePngAsync(std::filesystem::path path, std::vector<uint8_t> bgra, uint32_t w, uint32_t h, void (*done)(bool)) {
     g_pending_writes++;
+    if (g_closing) {  // after the count went up, so the drain either sees this write or this call sees the flag
+        g_pending_writes--;
+        LOGE("screenshot: %s dropped, the program is closing", path.c_str());
+        return;
+    }
     std::thread([path = std::move(path), px = std::move(bgra), w, h, done] {
         std::vector<uint8_t> png = EncodePng(px, w, h);
         bool ok = false;
