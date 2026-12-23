@@ -386,6 +386,7 @@ struct Image {
     VkImageView view = VK_NULL_HANDLE;    // what shaders read: the colour, or a depth image's depth
     VkImageView attach = VK_NULL_HANDLE;  // a depth image's depth and stencil as an attachment
     VkImageView stencil = VK_NULL_HANDLE;  // a depth image's stencil in green, made when ReadStencil first asks
+    VkImageView opaque = VK_NULL_HANDLE;   // the colour with alpha 1, made when EnsureOpaqueView first asks
     Allocation mem;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -685,6 +686,7 @@ private:
     Picture* EnsureStencilPicture(const Target& t);
     Pic* ShownPicture(Target* t);
     VkImageView EnsureStencilView(Image& img);
+    VkImageView EnsureOpaqueView(Image& img);
     bool FillPicture(Image& img, DXGI_FORMAT fmt, const void* pixels, uint32_t pitch);
     bool DrawPass(const PassInfo& p, Image& out);
     void Resolve(Target& t) {
@@ -1510,6 +1512,7 @@ void VulkanBackend::DestroyImage(Image& i) {
     if (i.view) vkDestroyImageView(device_, i.view, nullptr);
     if (i.attach) vkDestroyImageView(device_, i.attach, nullptr);
     if (i.stencil) vkDestroyImageView(device_, i.stencil, nullptr);
+    if (i.opaque) vkDestroyImageView(device_, i.opaque, nullptr);
     if (i.image) vkDestroyImage(device_, i.image, nullptr);
     memory_.Free(i.mem);
     i = {};
@@ -1840,6 +1843,19 @@ Picture* VulkanBackend::EnsureStencilPicture(const Target& t) {
     }
     if (!stencil_) stencil_ = MakePicture(t.w, t.h, DXGI_FORMAT_R8_UNORM, nullptr, 0);
     return stencil_;
+}
+
+// a colour image read through a format without alpha
+VkImageView VulkanBackend::EnsureOpaqueView(Image& img) {
+    if (img.opaque) return img.opaque;
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = img.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = img.format;
+    vi.components.a = VK_COMPONENT_SWIZZLE_ONE;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(device_, &vi, nullptr, &img.opaque) != VK_SUCCESS) img.opaque = VK_NULL_HANDLE;
+    return img.opaque;
 }
 
 // Direct3D reads a depth buffer's stencil in green, a Vulkan stencil view has it in red
@@ -2437,6 +2453,9 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     return BindGuestTexture(s, stage, d, fi, stages);
 }
 
+// X1R5G5B5, R5G6B5, X8R8G8B8, swizzled and linear: colour formats with no alpha
+bool NoAlphaFormat(uint32_t f) { return f == 0x03 || f == 0x05 || f == 0x07 || f == 0x11 || f == 0x1C || f == 0x1E; }
+
 VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, bool box,
                                              DrawTextures& stages) {
     TexInfo& info = stages.info[stage];
@@ -2459,12 +2478,18 @@ VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const Te
     }
     if (hooks_) hooks_->Sampled(d, &t, 0, info);
     // the console reads the pixels it is about to overwrite: give the draw a copy
-    if (feedback) return Feedback(t);
+    // read through a format without alpha the console's alpha is 1, whatever the draws left in the target's (Crimson
+    // Skies' boost blur took the back buffer's alpha as its blend weight and kept a ghost of the frames before)
+    const bool opaque = !t.depth && NoAlphaFormat(d.format);
+    if (feedback) {
+        VkImageView copy = Feedback(t);
+        return copy && opaque ? EnsureOpaqueView(t.fb) : copy;
+    }
     if (t.depth) info.shadow = ShadowDepthKind(d.format);
     Image* r = Flat(t);
     if (!r) return VK_NULL_HANDLE;
     Transition(*r, kReadOnly);
-    return r->view;
+    return opaque ? EnsureOpaqueView(*r) : r->view;
 }
 
 bool SameTexture(const Tex& tx, const TextureDesc& d) {
