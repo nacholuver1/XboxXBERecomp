@@ -62,17 +62,33 @@ constexpr uint64_t kNeedBytes = 700ull << 20;  // generated sources 118 MB + obj
 constexpr uint64_t kJobBytes = 512ull << 20;   // the compile budget per job, as the Windows build
 
 fs::path g_log;  // build.log, once the folder exists
+double g_lo = 0, g_hi = 1;  // the part of the progress bar the running step may use
 
+// RecompLauncher's `progress <0-1> <text>` line; v is the step's own 0..1, mapped into [g_lo, g_hi]
 void Progress(double v, const std::string& text) {
-    std::printf("progress %.3f %s\n", v, text.c_str());
+    std::printf("progress %.3f %s\n", g_lo + (g_hi - g_lo) * v, text.c_str());
     std::fflush(stdout);
 }
 
+// the reason, the log's place, then (last, where the launcher shows it) the reason's first line in plain words
 [[noreturn]] void Fail(const std::string& why) {
+    std::fflush(stdout);
     std::fprintf(stderr, "Crimson Skies first start failed: %s\n", why.c_str());
     if (!g_log.empty() && fs::exists(g_log)) std::fprintf(stderr, "Log: %s\n", g_log.c_str());
+    std::string first = why.substr(0, why.find('\n'));
+    while (!first.empty() && (first.back() == ':' || first.back() == ' ')) first.pop_back();
+    std::fprintf(stderr, "Setup stopped: %s\n", first.c_str());
     std::fflush(stderr);
     std::exit(1);
+}
+
+// a wrong game file (RecompLauncher sends the player back to the game row); never returns
+[[noreturn]] void WrongInput(bool prepare, const std::string& why) {
+    if (prepare) {
+        std::printf("wrong-input game %s\n", why.substr(0, why.find('\n')).c_str());
+        std::fflush(stdout);
+    }
+    Fail(why);
 }
 
 std::string Hex(const uint8_t* d, size_t n) {
@@ -327,10 +343,11 @@ fs::path FindCompiler(std::string& version_line, const fs::path& tmp, bool requi
         return p;
     }
     if (!required) return {};
-    Fail(problem.empty() ? "no C++ compiler found. Install clang (version 16 or newer, for example the package "
-                           "'clang'), or set CXX to a clang++ and start again. The game's code is built on this "
-                           "computer from your own game files, once."
-                         : problem + ". Install clang 16 or newer, or set CXX to it, and start again.");
+    Fail(problem.empty() ? "clang not found: install clang 16 or newer, e.g. sudo apt install clang lld (or set CXX to "
+                           "a clang++), then try again. The game's code is built on this computer from your own game "
+                           "files, once."
+                         : "clang not found: " + problem + ". Install clang 16 or newer, e.g. sudo apt install clang lld, "
+                           "or set CXX to it, then try again.");
 }
 
 int Cores() {
@@ -617,26 +634,221 @@ void Build(const Recipe& r, const fs::path& bindir, const fs::path& cxx, const s
     Progress(1.0, "The game is ready");
 }
 
+
+// ---- the shader compiler (DXC) -------------------------------------------------------------------------------------
+// The Vulkan renderer compiles shaders with Microsoft's DXC (libdxcompiler.so, opened at run time). It is not shipped:
+// the build step downloads Microsoft's own Linux release, checks size and SHA-256 before it unpacks anything, lists the
+// archive and refuses absolute or `..` paths, unpacks only the two libraries into <data>/dxc/lib and writes dxc.ok last.
+// The game is started with XBE_DXC_DIR pointing there (a XBE_DXC_DIR the player set themselves wins and skips the fetch).
+constexpr const char* kDxcUrl =
+    "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2505.1/linux_dxc_2025_07_14.x86_64.tar.gz";
+constexpr uint64_t kDxcSize = 12648060;
+constexpr const char* kDxcSha256 = "f2213da1fc99dc8778c8823078e16ba97c7f80f86a1d4520ab1adf4b462bc48c";
+const char* const kDxcLibs[] = {"lib/libdxcompiler.so", "lib/libdxil.so"};
+
+fs::path DxcRoot() { return linuxpaths::DataDir() / "dxc"; }
+
+std::string DxcOkText() { return std::string("dxc 1.8.2505.1 ") + std::to_string(kDxcSize) + " " + kDxcSha256 + "\n"; }
+
+bool DxcCurrent() {
+    std::string have;
+    std::error_code ec;
+    return ReadFile(DxcRoot() / "dxc.ok", have) && have == DxcOkText() &&
+           fs::is_regular_file(DxcRoot() / "lib" / "libdxcompiler.so", ec);
+}
+
+bool DxcFromEnvironment() {
+    const char* e = std::getenv("XBE_DXC_DIR");
+    return e && *e;
+}
+
+// a tool of the system (curl, tar, sha256sum): its full path, or the advice for the player
+fs::path NeedTool(const std::string& name, const std::string& package) {
+    fs::path p = OnPath(name);
+    if (p.empty())
+        Fail(name + " not found: install " + package + " (for example sudo apt install " + package +
+             "), then try again. It is needed once, to fetch the shader compiler.");
+    return p;
+}
+
+// true when the list of tar entries is safe: nothing absolute, no `..` part, and both libraries present. `members`
+// gets the entries to unpack, spelled exactly as the archive lists them (Microsoft's start with "./")
+bool DxcEntriesSafe(const std::string& listing, std::vector<std::string>& members, std::string& why) {
+    std::vector<std::string> names = Split(listing, '\n');
+    members.clear();
+    for (auto& n : names) {
+        if (n.empty() || n[0] == '/' || n[0] == '~' || n.find('\\') != std::string::npos) {
+            why = "the archive has an unsafe path (" + n + ")";
+            return false;
+        }
+        for (auto& part : Split(n, '/'))
+            if (part == "..") {
+                why = "the archive has an unsafe path (" + n + ")";
+                return false;
+            }
+    }
+    for (const char* lib : kDxcLibs) {
+        bool found = false;
+        for (auto& n : names) {
+            std::string plain = n.rfind("./", 0) == 0 ? n.substr(2) : n;
+            if (plain == lib) {
+                members.push_back(n);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            why = std::string("the archive does not hold ") + lib;
+            return false;
+        }
+    }
+    return true;
+}
+
+// downloads, verifies and unpacks DXC; Fail()s with plain words. CS_DXC_URL replaces the address (tests only: the size
+// and SHA-256 pins stay, so a different file is refused)
+void FetchDxc() {
+    std::error_code ec;
+    fs::path root = DxcRoot();
+    fs::create_directories(root, ec);
+    if (ec) Fail("cannot make " + root.string() + ": " + ec.message());
+    fs::remove(root / "dxc.ok", ec);  // no stamp until everything is in place
+
+    fs::path curl = NeedTool("curl", "curl"), tar = NeedTool("tar", "tar"), sum = NeedTool("sha256sum", "coreutils");
+    const char* over = std::getenv("CS_DXC_URL");
+    std::string url = over && *over ? over : kDxcUrl;
+    fs::path part = root / "linux_dxc.tar.gz.part", log = root / "dxc.log", scratch = root / "capture.tmp";
+    fs::remove(part, ec);
+
+    Progress(0.0, "Downloading the shader compiler (DXC, 12 MB)");
+    int log_fd = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (log_fd < 0) Fail("cannot write " + log.string());
+    std::vector<std::string> cv = {curl.string(), "--fail", "--location", "--silent", "--show-error", "--connect-timeout", "30",
+                                   "--retry", "2", "--max-filesize", "20000000"};
+    if (over && *over) cv.insert(cv.end(), {"--proto", "=https,http,file"});
+    else cv.insert(cv.end(), {"--proto", "=https", "--proto-redir", "=https"});
+    cv.insert(cv.end(), {"-o", part.string(), url});
+    pid_t pid = Start(cv, log_fd, {}, false);
+    close(log_fd);
+    if (pid < 0) Fail("cannot start curl");
+    int status = -1;
+    double shown = 0;
+    for (;;) {
+        int st = 0;
+        pid_t got = waitpid(pid, &st, WNOHANG);
+        if (got == pid) {
+            status = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+            break;
+        }
+        if (got < 0 && errno != EINTR) break;
+        std::error_code sec;
+        uint64_t have = fs::exists(part, sec) ? uint64_t(fs::file_size(part, sec)) : 0;
+        double f = std::min(0.95, double(have) / double(kDxcSize));
+        if (f - shown >= 0.05) {
+            shown = f;
+            Progress(f * 0.8, "Downloading the shader compiler (DXC, 12 MB)");
+        }
+        usleep(200 * 1000);
+    }
+    if (status != 0) {
+        std::string tail = LogTail(log, 400);
+        fs::remove(part, ec);
+        Fail("could not download the shader compiler (DXC) from " + url + ": " + tail +
+             "Check your internet connection, then try again.");
+    }
+
+    // verify before anything is unpacked
+    Progress(0.82, "Checking the shader compiler download");
+    uint64_t size = fs::exists(part, ec) ? uint64_t(fs::file_size(part, ec)) : 0;
+    if (size != kDxcSize) {
+        fs::remove(part, ec);
+        Fail("the downloaded shader compiler has the wrong size (" + std::to_string(size) + " bytes, expected " +
+             std::to_string(kDxcSize) + "); it was refused and nothing was unpacked. Try again later.");
+    }
+    std::string out = Capture({sum.string(), part.string()}, scratch);
+    std::string got = Lower(out.substr(0, 64));
+    if (out.size() < 64 || got != kDxcSha256) {
+        fs::remove(part, ec);
+        Fail("the downloaded shader compiler does not match its published checksum; it was refused and nothing was "
+             "unpacked. Try again later.");
+    }
+    std::string listing = Capture({tar.string(), "-tzf", part.string()}, scratch), why;
+    std::vector<std::string> members;
+    if (listing.empty() || !DxcEntriesSafe(listing, members, why)) {
+        fs::remove(part, ec);
+        Fail((listing.empty() ? std::string("the shader compiler archive cannot be read") : why) +
+             "; it was refused and nothing was unpacked.");
+    }
+
+    // unpack only the two libraries, into a staging folder of ours, then move them into place
+    Progress(0.9, "Unpacking the shader compiler");
+    fs::path stage = root / ("unpack-" + std::to_string(getpid()));
+    fs::remove_all(stage, ec);
+    fs::create_directories(stage, ec);
+    std::vector<std::string> xv = {tar.string(), "-xzf", part.string(), "--no-same-owner", "-C", stage.string()};
+    for (auto& m : members) xv.push_back(m);
+    int xlog = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    pid = Start(xv, xlog, {}, false);
+    if (xlog >= 0) close(xlog);
+    bool ok = pid > 0 && Wait(pid) == 0;
+    for (const char* lib : kDxcLibs) {
+        fs::file_status ls = fs::symlink_status(stage / lib, ec);
+        if (!fs::is_regular_file(ls)) ok = false;  // a link or a missing file: refuse
+    }
+    if (!ok) {
+        std::string tail = LogTail(log, 400);
+        fs::remove_all(stage, ec);
+        fs::remove(part, ec);
+        Fail("could not unpack the shader compiler: " + tail + "Try again.");
+    }
+    fs::create_directories(root / "lib", ec);
+    for (const char* lib : kDxcLibs) {
+        fs::rename(stage / lib, root / lib, ec);
+        if (ec) {
+            fs::remove_all(stage, ec);
+            Fail(std::string("cannot place ") + lib + " in " + root.string());
+        }
+    }
+    fs::remove_all(stage, ec);
+    fs::remove(part, ec);
+    fs::remove(log, ec);
+    {
+        std::ofstream o(root / "dxc.ok.tmp", std::ios::binary);
+        o << DxcOkText();
+        o.close();
+        if (!o) Fail("cannot write the shader compiler stamp in " + root.string());
+    }
+    fs::rename(root / "dxc.ok.tmp", root / "dxc.ok", ec);
+    if (ec) Fail("cannot write the shader compiler stamp: " + ec.message());
+    Progress(1.0, "The shader compiler is ready");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string game;
-    bool rebuild = false, build_only = false;
+    bool rebuild = false, build_only = false, prepare = false;
     std::vector<std::string> pass;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--game" && i + 1 < argc) game = argv[++i];
+        else if (a.rfind("--game=", 0) == 0) game = a.substr(7);
+        else if (a == "--prepare") prepare = true;
+        else if (a == "--no-launcher" || a == "--no-update-check") {}  // the Windows program's flags; nothing to do here
         else if (a == "--rebuild") rebuild = true;
         else if (a == "--build-only") build_only = true;
         else if (a == "--help" || a == "-h") {
-            std::printf("usage: %s --game <disc image (.iso) | default.xbe | folder> [--rebuild] [--build-only] [game options]\n"
+            std::printf("usage: %s --game <disc image (.iso) | default.xbe | folder> [--prepare] [--rebuild] [--build-only] [game options]\n"
                         "  Builds the game's code from your own files on the first start (needs clang 16 or newer),\n"
                         "  then starts the game with the remaining options. --rebuild forces the build again,\n"
-                        "  --build-only stops after it.\n",
+                        "  --build-only stops after it. --prepare is the setup step RecompLauncher runs: it builds, fetches the\n"
+                        "  shader compiler, prints progress lines and does not start the game.\n",
                         argv[0]);
             return 0;
         } else pass.push_back(a);
     }
+    if (prepare) build_only = true;
+    if (game.empty() && prepare) WrongInput(true, "no game file was chosen");
     if (game.empty()) {
         std::fprintf(stderr, "Pass the game with --game <its disc image (.iso), default.xbe, or the folder holding it>.\n");
         return 1;
@@ -650,14 +862,14 @@ int main(int argc, char** argv) {
     // 1. the game: which xbe, and is it one this build supports
     std::vector<uint8_t> xbe;
     std::string where;
-    if (!LoadXbe(game, xbe, where, why)) Fail(why);
+    if (!LoadXbe(game, xbe, where, why)) WrongInput(prepare, why);
     std::string sha = Sha1(xbe.data(), xbe.size());
     std::vector<std::string> known = Split(CS_KNOWN_XBE_SHA1, ',');
     if (std::find(known.begin(), known.end(), sha) == known.end()) {
         std::string list;
         for (auto& k : known) list += (list.empty() ? "" : ", ") + k;
-        Fail("the default.xbe in " + where + " (SHA-1 " + sha + ") is not a release this version supports (" + list +
-             "). Use the retail disc image of the original Xbox game.");
+        WrongInput(prepare, "the default.xbe in " + where + " (SHA-1 " + sha + ") is not a release this version supports (" +
+                                list + "). Use the retail disc image of the original Xbox game.");
     }
     bool retail = !known.empty() && sha == known[0];
 
@@ -682,25 +894,40 @@ int main(int argc, char** argv) {
     std::string have;
     ReadFile(stamp, have);
     bool current = !rebuild && access(exe.c_str(), X_OK) == 0 && StampMatches(have, want, !cxx.empty());
+    bool need_dxc = !DxcFromEnvironment() && !DxcCurrent();
     if (!current) {
         if (cxx.empty()) cxx = FindCompiler(compiler_line, code / "cxx-version.tmp", true);  // fails with the advice
         want = StampText(r, sha, bindir, compiler_line);
         struct statvfs vfs;
         if (statvfs(code.c_str(), &vfs) == 0 && uint64_t(vfs.f_bavail) * vfs.f_frsize < kNeedBytes)
             Fail("not enough free space in " + code.string() + " (about 700 MB are needed while the game's code is built)");
+    }
+    if (current && !need_dxc) Progress(1.0, "Already built");
+    if (need_dxc) {  // first: it is small, and a missing curl should show before the long compile
+        g_lo = 0;
+        g_hi = current ? 1.0 : 0.08;
+        FetchDxc();
+    }
+    if (!current) {
+        g_lo = need_dxc ? 0.08 : 0.0;
+        g_hi = 1.0;
         fs::remove(stamp, ec);  // from here on no stamp until the build is whole
         Progress(0.0, "Building the game's code from your game files (first start, a few minutes)");
         Build(r, bindir, cxx, xbe, sha, retail, code, want, exe);
-    } else {
-        Progress(1.0, "The game's code is current");
     }
     if (lock >= 0) close(lock);
     if (build_only) return 0;
 
     // 3. the game
     setenv("CS_APP_DIR", bindir.c_str(), 1);
+    setenv("XBE_DXC_DIR", (DxcRoot() / "lib").c_str(), 0);  // a folder the player named themselves is kept
     std::vector<std::string> args = {exe.string(), game};
     args.insert(args.end(), pass.begin(), pass.end());
+    // the game program's own default is a headless run (renderer null); a player wants the window
+    bool has_renderer = std::getenv("XBE_RENDERER") != nullptr;
+    for (auto& a : pass)
+        if (a == "--renderer") has_renderer = true;
+    if (!has_renderer) args.insert(args.end(), {"--renderer", "vulkan"});
     std::vector<char*> av;
     for (auto& a : args) av.push_back(const_cast<char*>(a.c_str()));
     av.push_back(nullptr);

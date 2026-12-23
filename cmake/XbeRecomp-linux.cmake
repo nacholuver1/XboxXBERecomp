@@ -106,7 +106,10 @@ function(add_xbe_image_linux target xbe)
     endif()
     add_library(${target}_dxc OBJECT ${XBE_SDK_DIR}/runtime/linux/dxc_bridge.cpp)
     target_include_directories(${target}_dxc PRIVATE ${XBE_DXC_ROOT}/include)
-    target_compile_definitions(${target}_dxc PRIVATE XBE_DXC_DEFAULT_DIR="${XBE_DXC_ROOT}/lib")
+    # a release build (XBE_DXC_NO_BAKE=ON) names no folder of the builder; the driver sets XBE_DXC_DIR instead
+    if(NOT XBE_DXC_NO_BAKE)
+        target_compile_definitions(${target}_dxc PRIVATE XBE_DXC_DEFAULT_DIR="${XBE_DXC_ROOT}/lib")
+    endif()
 
     # everything but the generated code and the xbe hash is one object library (${target}_host): the first-start recipe
     # ships its objects, the player's machine compiles only the generated parts and links them with these
