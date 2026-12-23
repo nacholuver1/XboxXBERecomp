@@ -2920,6 +2920,10 @@ SamplerDesc StageSampler(const State& s, int i, const DrawTextures& stages, bool
         sd.mip = VK_SAMPLER_MIPMAP_MODE_NEAREST;
         sd.compare = CmpFunc(s.rs[kRsShadowFunc]);
         sd.aniso = 1;
+        // the border is a depth too and reverses with the rest, or a white one (the far plane, so nothing outside the
+        // map is shadowed) shadows everything around the map: Crimson Skies' plane shadow turned the water near it dark
+        if (border && g_reversed_depth)
+            for (float& c : sd.border) c = 1.0f - c;
     }
     return sd;
 }
