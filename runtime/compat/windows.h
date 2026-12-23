@@ -21,6 +21,12 @@ typedef uint8_t BYTE;
 #define FALSE 0
 #endif
 typedef uint64_t ULONGLONG;
+typedef int32_t LONG;
+struct tagRECT {
+    LONG left, top, right, bottom;
+};
+typedef tagRECT RECT;
+#define MAX_PATH 260
 
 #include <chrono>
 #include <cstdio>

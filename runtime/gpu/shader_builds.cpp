@@ -1,6 +1,8 @@
 #include "gpu/shader_builds.h"
 
+#ifdef _WIN32
 #include <d3dcompiler.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -78,6 +80,11 @@ void DropBuilds() {
 
 ComPtr<ID3DBlob> ShaderBuilds::CompileDxbc(const std::string& src, const std::string& entry,
                                            const std::string& profile, std::string& errors) {
+#ifndef _WIN32
+    (void)src; (void)entry; (void)profile;
+    errors = "no DXBC compiler on this platform";
+    return nullptr;
+#else
     ComPtr<ID3DBlob> code;
     ComPtr<ID3DBlob> err;
     HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, entry.c_str(), profile.c_str(),
@@ -85,6 +92,7 @@ ComPtr<ID3DBlob> ShaderBuilds::CompileDxbc(const std::string& src, const std::st
     if (SUCCEEDED(hr)) return code;
     if (err) errors = static_cast<const char*>(err->GetBufferPointer());
     return nullptr;
+#endif
 }
 
 uint64_t ShaderBuilds::Register(std::string src, const char* entry, const char* profile) {
@@ -118,7 +126,7 @@ ID3DBlob* ShaderBuilds::Code(uint64_t hash) {
     ComPtr<ID3DBlob> code = compiler_(s.text, s.entry, s.profile, errors);
     if (!code) {
         LOGE("%s compile failed: %s", s.profile.c_str(), errors.c_str());
-        LOGE("%s", s.text.c_str());
+        if (errors.rfind("no DXC", 0) != 0) LOGE("%s", s.text.c_str());  // not the source of every shader a missing DXC fails
     }
     lock.lock();
     s.code = std::move(code);

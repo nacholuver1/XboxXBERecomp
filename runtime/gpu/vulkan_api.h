@@ -6,12 +6,16 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
 #include <vulkan/vulkan.h>
+#ifdef _WIN32
 #include <vulkan/vulkan_win32.h>
+#endif
 
 namespace gpu {
 
@@ -19,6 +23,12 @@ namespace gpu {
     X(vkCreateInstance)                     \
     X(vkEnumerateInstanceExtensionProperties) \
     X(vkEnumerateInstanceVersion)
+
+#ifdef _WIN32
+#define VK_PLATFORM_SURFACE_FUNCTION(X) X(vkCreateWin32SurfaceKHR)
+#else
+#define VK_PLATFORM_SURFACE_FUNCTION(X)  // the window library creates the surface
+#endif
 
 #define VK_INSTANCE_FUNCTIONS(X)                   \
     X(vkDestroyInstance)                           \
@@ -32,7 +42,7 @@ namespace gpu {
     X(vkEnumerateDeviceExtensionProperties)        \
     X(vkCreateDevice)                              \
     X(vkGetDeviceProcAddr)                         \
-    X(vkCreateWin32SurfaceKHR)                     \
+    VK_PLATFORM_SURFACE_FUNCTION(X)                \
     X(vkDestroySurfaceKHR)                         \
     X(vkGetPhysicalDeviceSurfaceSupportKHR)        \
     X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)   \

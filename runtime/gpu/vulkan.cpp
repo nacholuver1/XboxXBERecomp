@@ -21,9 +21,13 @@
 #include <unordered_set>
 #include <vector>
 
+#ifdef _WIN32
 #include <imgui.h>
 #include <backends/imgui_impl_vulkan.h>
 #include <backends/imgui_impl_win32.h>
+#else
+#include "linux/window_linux.h"
+#endif
 
 #include "app/app.h"
 #include "core/diag.h"
@@ -189,6 +193,18 @@ bool Compressed(DXGI_FORMAT f) {
 uint32_t FormatBytes(DXGI_FORMAT f) {
     if (f == DXGI_FORMAT_BC1_UNORM) return 8;
     return Compressed(f) ? 16 : 4;
+}
+
+// the window's client area (a Linux window reports its size in pixels from its event loop's thread)
+void ClientRect(HWND hwnd, RECT& rc) {
+#ifdef _WIN32
+    GetClientRect(hwnd, &rc);
+#else
+    (void)hwnd;
+    uint32_t w = 0, h = 0;
+    linuxwin::ClientSize(w, h);
+    rc = {0, 0, LONG(w), LONG(h)};
+#endif
 }
 
 VkRect2D Rect(const RECT& r) {
@@ -956,7 +972,11 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     guest_h_ = height;
     HWND hwnd = static_cast<HWND>(app::Window());
     if (!LoadVulkan()) {
+#ifdef _WIN32
         LOGE("vulkan: vulkan-1.dll not found");
+#else
+        LOGE("vulkan: libvulkan.so.1 not found");
+#endif
         return false;
     }
     if (!CreateInstance() || !CreateSurface(hwnd) || !PickDevice() || !CreateDevice()) return false;
@@ -966,7 +986,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     if (!CreateFrames()) return false;
     // a minimized window gets its swap chain once it is back
     RECT rc;
-    GetClientRect(hwnd, &rc);
+    ClientRect(hwnd, rc);
     uint32_t w = uint32_t(std::max<LONG>(rc.right - rc.left, 1));
     uint32_t h = uint32_t(std::max<LONG>(rc.bottom - rc.top, 1));
     hdr_ = hdr_watch_.Update();
@@ -997,10 +1017,12 @@ VulkanBackend::~VulkanBackend() {
     if (started_) g_started--;
     if (device_ && device_ready_) {
         vkDeviceWaitIdle(device_);
+#ifdef _WIN32
         if (ui_ready_) {
             std::lock_guard lock(app::UiLock());
             ImGui_ImplVulkan_Shutdown();
         }
+#endif
         DestroySwapImages();
         if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
         for (auto& [key, t] : targets_) {
@@ -1057,7 +1079,15 @@ bool VulkanBackend::CreateInstance() {
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     ai.pApplicationName = app::kGame.log;
     ai.apiVersion = VK_API_VERSION_1_3;
+#ifdef _WIN32
     std::vector<const char*> extensions = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+#else
+    std::vector<const char*> extensions = linuxwin::InstanceExtensions();  // VK_KHR_surface and the platform's
+    if (extensions.empty()) {
+        LOGE("vulkan: the window library names no instance extensions for a surface");
+        return false;
+    }
+#endif
     uint32_t n = 0;
     vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
     std::vector<VkExtensionProperties> available(n);
@@ -1078,14 +1108,24 @@ bool VulkanBackend::CreateInstance() {
 }
 
 bool VulkanBackend::CreateSurface(HWND hwnd) {
+#ifdef _WIN32
     VkWin32SurfaceCreateInfoKHR si{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
     si.hinstance = GetModuleHandleW(nullptr);
     si.hwnd = hwnd;
     if (vkCreateWin32SurfaceKHR(instance_, &si, nullptr, &surface_) != VK_SUCCESS) {
+#else
+    uint64_t surface = 0;
+    (void)hwnd;
+    if (!linuxwin::CreateSurface(instance_, surface)) {
+        surface = 0;
+#endif
         surface_ = VK_NULL_HANDLE;
         LOGE("vulkan: no surface for the window");
         return false;
     }
+#ifndef _WIN32
+    surface_ = reinterpret_cast<VkSurfaceKHR>(surface);
+#endif
     return true;
 }
 
@@ -1264,9 +1304,14 @@ void VulkanBackend::OpenPipelineCache() {
     std::error_code ec;
     std::filesystem::path dir = app::ExeDir() / "shadercache";
     std::filesystem::create_directories(dir, ec);
+#ifdef _WIN32
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     cache_file_ = dir / (std::filesystem::path(exe).stem().wstring() + L"_vulkan.bin");
+#else
+    std::error_code self_ec;
+    cache_file_ = dir / (std::filesystem::read_symlink("/proc/self/exe", self_ec).stem().wstring() + L"_vulkan.bin");
+#endif
     std::vector<uint8_t> data;
     if (FILE* f = _wfopen(cache_file_.c_str(), L"rb")) {
         std::fseek(f, 0, SEEK_END);
@@ -1368,6 +1413,10 @@ PFN_vkVoidFunction VulkanBackend::UiFunction(const char* name, void* self) {
     return f;
 }
 
+#ifndef _WIN32
+// no overlay on Linux yet (milestone M1): nothing is drawn over the frame
+bool VulkanBackend::InitUi() { return true; }
+#else
 bool VulkanBackend::InitUi() {
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -1398,6 +1447,7 @@ bool VulkanBackend::InitUi() {
     ui_ready_ = true;
     return true;
 }
+#endif
 
 bool VulkanBackend::CreateImage(const ImageDesc& d, Image& out) {
     out = {};
@@ -3190,7 +3240,7 @@ void VulkanBackend::CopyByDraw(const Target& src_t, Image& src, Target& dst_t, c
         float w = (r.x1 - r.x0) * dst_scale;
         float h = (r.y1 - r.y0) * dst_scale;
         // a Vulkan scissor starts inside the target
-        RECT scissor{std::max(LONG(x), 0L), std::max(LONG(y), 0L), std::min(LONG(x + w), LONG(dst_t.w)),
+        RECT scissor{std::max(LONG(x), LONG(0)), std::max(LONG(y), LONG(0)), std::min(LONG(x + w), LONG(dst_t.w)),
                      std::min(LONG(y + h), LONG(dst_t.h))};
         if (scissor.right <= scissor.left || scissor.bottom <= scissor.top) continue;
         SetViewport(x, y, w, h);
@@ -3316,7 +3366,7 @@ void VulkanBackend::CapCounts() {
 
 void VulkanBackend::ResizeSwap() {
     RECT rc;
-    GetClientRect(static_cast<HWND>(app::Window()), &rc);
+    ClientRect(static_cast<HWND>(app::Window()), rc);
     uint32_t w = uint32_t(std::max<LONG>(rc.right - rc.left, 0));
     uint32_t h = uint32_t(std::max<LONG>(rc.bottom - rc.top, 0));
     bool vsync = app::Get().vsync;
@@ -3576,6 +3626,7 @@ void VulkanBackend::BlitFrame(const Image& shown) {
 }
 
 void VulkanBackend::RenderUi() {
+#ifdef _WIN32
     std::lock_guard lock(app::UiLock());
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplWin32_NewFrame();
@@ -3583,6 +3634,7 @@ void VulkanBackend::RenderUi() {
     if (app::kGame.ui) app::kGame.ui(fps_);
     ImGui::Render();
     ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), Cmd());
+#endif
 }
 
 void VulkanBackend::PresentImage(uint32_t index) {
@@ -3675,6 +3727,19 @@ void VulkanBackend::Present(const Surface& front) {
         g_perf.swap += PerfMs(perf_swap);
     }
 
+#ifndef _WIN32
+    // every 5 s how many frames the window got (the smoke test of the Linux port reads it)
+    {
+        static uint64_t shown_n = 0, held_n = 0;
+        static auto last = std::chrono::steady_clock::now();
+        (show ? shown_n : held_n)++;
+        if (now - last >= std::chrono::seconds(5)) {
+            last = now;
+            LOGR("vulkan: %llu presents, %llu shown, %llu held back (%.1f fps)", (unsigned long long)(presents_ + 1),
+                 (unsigned long long)shown_n, (unsigned long long)held_n, fps_);
+        }
+    }
+#endif
     DeliverReports();
     presents_++;
     presents_seen_.store(presents_);
@@ -3721,8 +3786,17 @@ void VulkanBackend::SavePipelineCache() {
         ok = std::fwrite(data.data(), 1, size, f) == size;
         ok = std::fclose(f) == 0 && ok;
     }
+#ifdef _WIN32
     if (ok && MoveFileExW(tmp.c_str(), cache_file_.c_str(), MOVEFILE_REPLACE_EXISTING)) return;
     DeleteFileW(tmp.c_str());
+#else
+    std::error_code ec;
+    if (ok) {
+        std::filesystem::rename(tmp, cache_file_, ec);
+        if (!ec) return;
+    }
+    std::filesystem::remove(tmp, ec);
+#endif
     LOGE("vulkan: pipeline cache not saved");
 }
 

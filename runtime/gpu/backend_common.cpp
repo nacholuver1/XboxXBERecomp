@@ -1,6 +1,8 @@
 #include "gpu/backend_common.h"
 
+#ifdef _WIN32
 #include <d3d12.h>
+#endif
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -996,6 +998,7 @@ void WriteBmp(const CaptureLog& cap, const char* name, const std::vector<uint8_t
     fclose(f);
 }
 
+#ifdef _WIN32
 app::Renderer Renderer(app::Renderer setting) { return setting; }
 
 std::unique_ptr<Backend> CreateRenderer(app::Renderer setting) {
@@ -1087,6 +1090,15 @@ const HdrDisplay& HdrWatch::Update() {
          display_.paper);
     return display_;
 }
+
+#else
+// no HDR lookup off Windows: the window is SDR (the Vulkan renderer's own colour space choice stands)
+const HdrDisplay& HdrWatch::Update() {
+    display_ = {};
+    g_hdr_on = false;
+    return display_;
+}
+#endif
 
 bool HdrOn() { return g_hdr_on; }
 
