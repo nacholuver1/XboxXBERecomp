@@ -262,9 +262,11 @@ public:
     // amount it leaks, and bright edges ghost less
     void SetLinear(bool on) override {
         if (linear_ == int(on)) return;
-        linear_ = on;
-        if (Guard([&] { weaver_->setShaderSRGBConversion(on, on); }))
+        // noted only once the runtime took it, so a failed call is tried again at the next weave
+        if (Guard([&] { weaver_->setShaderSRGBConversion(on, on); })) {
+            linear_ = on;
             LOGR("leiasr: woven %s", on ? "in linear light" : "as gamma encoded values");
+        }
     }
 
     bool Weave(ID3D12GraphicsCommandList* list, uint32_t w, uint32_t h) override {
