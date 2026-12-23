@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -16,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <imgui.h>
@@ -666,6 +668,7 @@ private:
     bool Acquire(VkSemaphore acquired, uint32_t& index);
     void DrawFrame(Target* t, uint32_t index);
     void BlitFrame(Target& t);
+    void SaveScreenshot(Target& t);
     void RenderUi();
     void PresentImage(uint32_t index);
     void ResetFrame();
@@ -2257,6 +2260,12 @@ VkShaderModule VulkanBackend::EnsurePointShader(bool sprite) {
 // false when the ring has no room left for them
 bool VulkanBackend::UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k,
                                     const DrawTextures& stages, GuestExtent size, DrawConstants& c, Bindings& b) {
+    // pretransformed vertices (the screen space 2D and the movies) go through hud's scale and offset in the vertex shader:
+    // identity here, as D3D12Backend's HudFit leaves it; zeros collapse every such draw to a point
+    c.hud[0] = 1;
+    c.hud[1] = 0;
+    c.hud[2] = 1;
+    c.hud[3] = 0;
     FillSurfaceConstants(s, size, c);
     // points: host pixels per console pixel, also keeps them off the far edge pull out of screen passes
     if (k.topo == uint32_t(Topology::Points)) c.surf[3] = TargetScale();
@@ -2911,8 +2920,52 @@ bool VulkanBackend::Acquire(VkSemaphore acquired, uint32_t& index) {
     return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
 }
 
+// F12: the picture as the window shows it, without the overlays, to screenshots\<name>_<date>_<time>.png beside the exe.
+// Drawn into an image of its own and read back before the frame; the PNG is written off thread
+void VulkanBackend::SaveScreenshot(Target& t) {
+    Image shot;
+    if (!CreateImage({kSwapFormat, bb_w_, bb_h_, kColorUsage}, shot)) {
+        LOGE("screenshot: no image");
+        return;
+    }
+    SetBlitTarget(shot);
+    VkClearAttachment black{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
+    black.clearValue.color.float32[3] = 1;
+    VkClearRect all{{{0, 0}, {bb_w_, bb_h_}}, 0, 1};
+    vkCmdClearAttachments(Cmd(), 1, &black, 1, &all);
+    BlitFrame(t);
+    std::vector<uint8_t> px;
+    bool read = ReadBack(shot, bb_w_, bb_h_, px);
+    Retire(shot);
+    if (!read) {
+        LOGE("screenshot: read-back failed");
+        return;
+    }
+    for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;  // opaque
+    SYSTEMTIME tm;
+    GetLocalTime(&tm);
+    wchar_t stamp[64];
+    swprintf(stamp, std::size(stamp), L"%ls_%04u-%02u-%02u_%02u-%02u-%02u", app::kGame.name, tm.wYear, tm.wMonth,
+             tm.wDay, tm.wHour, tm.wMinute, tm.wSecond);
+    std::error_code ec;
+    std::filesystem::path dir = app::ExeDir() / "screenshots";
+    std::filesystem::create_directories(dir, ec);
+    // a name no file has and no earlier screenshot of this run took: those are written off thread, maybe not yet
+    static std::unordered_set<std::wstring> taken;
+    std::filesystem::path path;
+    for (int n = 1;; n++) {
+        std::wstring name = std::wstring(stamp) + (n > 1 ? L"_" + std::to_wstring(n) : L"") + L".png";
+        path = dir / name;
+        if (!std::filesystem::exists(path, ec) && taken.insert(name).second) break;
+    }
+    texturedumper::WritePngAsync(path, std::move(px), bb_w_, bb_h_, [](bool ok) {
+        if (ok) app::PostNote("Screenshot saved to the screenshots folder");
+    });
+}
+
 void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
     if (t) Transition(t->img, kReadOnly);
+    if (t && g_screenshot.exchange(false)) SaveScreenshot(*t);
     Image& bb = swap_images_[index];
     // what the image held is not kept
     bb.layout = VK_IMAGE_LAYOUT_UNDEFINED;
