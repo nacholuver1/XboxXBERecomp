@@ -13,6 +13,7 @@ constexpr long FIONREAD_POSIX = FIONREAD;
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cstdint>
+#include <cstring>
 #include <thread>
 typedef int SOCKET; typedef unsigned long u_long;
 #define INVALID_SOCKET (-1)
@@ -22,14 +23,31 @@ inline int WSAStartup(WORD, WSADATA*) { return 0; }
 enum { WSAEWOULDBLOCK = 10035, WSAECONNRESET = 10054, WSAEINVAL = 10022, WSAENOTSOCK = 10038, WSAEAFNOSUPPORT = 10047,
        WSAESOCKTNOSUPPORT = 10044, WSAETIMEDOUT = 10060, WSAHOST_NOT_FOUND = 11001, WSA_IO_PENDING = 997,
        WSA_IO_INCOMPLETE = 996, WSA_OPERATION_ABORTED = 995, WSAEINPROGRESS = 10036, WSAENOTCONN = 10057,
-       WSAECONNREFUSED = 10061, WSAEADDRINUSE = 10048, WSAEMSGSIZE = 10040 };
-inline int WSAGetLastError() {
-    switch (errno) {
-        case EAGAIN: case EINPROGRESS: return WSAEWOULDBLOCK;
-        case ECONNRESET: return WSAECONNRESET; case ENOTCONN: return WSAENOTCONN; case ECONNREFUSED: return WSAECONNREFUSED;
-        case EADDRINUSE: return WSAEADDRINUSE; case EINVAL: return WSAEINVAL; case EMSGSIZE: return WSAEMSGSIZE;
-        default: return 10000 + errno;
+       WSAECONNREFUSED = 10061, WSAEADDRINUSE = 10048, WSAEMSGSIZE = 10040, WSAEINTR = 10004, WSAEBADF = 10009,
+       WSAENETUNREACH = 10051, WSAEHOSTUNREACH = 10065, WSAEACCES = 10013, WSAEADDRNOTAVAIL = 10049, WSAEISCONN = 10056,
+       WSAECONNABORTED = 10053, WSAENETDOWN = 10050 };
+// a Linux errno as the Winsock code the guest expects (it never sees the host's numbers)
+inline int ws_errno(int e) {
+    switch (e) {
+        case 0: return 0;
+        case EAGAIN: return WSAEWOULDBLOCK;  // EWOULDBLOCK is the same number
+        case EINPROGRESS: return WSAEINPROGRESS;
+        case EINTR: return WSAEINTR;
+        case EBADF: case ENOTSOCK: return WSAENOTSOCK;
+        case EACCES: return WSAEACCES;
+        case ECONNRESET: return WSAECONNRESET; case ECONNABORTED: return WSAECONNABORTED; case EPIPE: return WSAECONNRESET;
+        case ENOTCONN: return WSAENOTCONN; case EISCONN: return WSAEISCONN;
+        case ECONNREFUSED: return WSAECONNREFUSED; case ETIMEDOUT: return WSAETIMEDOUT;
+        case EADDRINUSE: return WSAEADDRINUSE; case EADDRNOTAVAIL: return WSAEADDRNOTAVAIL;
+        case ENETUNREACH: return WSAENETUNREACH; case EHOSTUNREACH: return WSAEHOSTUNREACH; case ENETDOWN: return WSAENETDOWN;
+        case EINVAL: return WSAEINVAL; case EMSGSIZE: return WSAEMSGSIZE; case EAFNOSUPPORT: return WSAEAFNOSUPPORT;
+        default: return 10000 + e;
     }
+}
+inline int WSAGetLastError() {
+    // a non-blocking connect reports WSAEWOULDBLOCK in Winsock, and the xnet code waits on that
+    if (errno == EINPROGRESS) return WSAEWOULDBLOCK;
+    return ws_errno(errno);
 }
 inline int closesocket(SOCKET s) { return close(s); }
 // Winsock's FIONBIO and FIONREAD
@@ -84,4 +102,16 @@ inline void ws_opt(int& level, int& opt) {
     }
 }
 inline int setsockopt(SOCKET s, int lv, int o, const char* v, int l) { ws_opt(lv, o); return ::setsockopt(s, lv, o, static_cast<const void*>(v), socklen_t(l)); }
-inline int getsockopt(SOCKET s, int lv, int o, char* v, int* l) { ws_opt(lv, o); socklen_t n = socklen_t(*l); int r = ::getsockopt(s, lv, o, v, &n); *l = int(n); return r; }
+inline int getsockopt(SOCKET s, int lv, int o, char* v, int* l) {
+    ws_opt(lv, o);
+    socklen_t n = socklen_t(*l);
+    int r = ::getsockopt(s, lv, o, v, &n);
+    *l = int(n);
+    if (r == 0 && lv == SOL_SOCKET && o == SO_ERROR && n >= sizeof(int)) {  // the guest gets Winsock error codes
+        int e;
+        std::memcpy(&e, v, sizeof(e));
+        e = ws_errno(e);
+        std::memcpy(v, &e, sizeof(e));
+    }
+    return r;
+}

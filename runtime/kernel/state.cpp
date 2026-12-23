@@ -84,7 +84,11 @@ void WriteState(const std::filesystem::path& dir) {
         std::fclose(out);
     }
     WriteMemory(dir);
-    LOGR("capture: guest threads and memory into %s", dir.string().c_str());
+#ifdef _WIN32
+    LOGR("capture: guest threads and memory into %ls", dir.c_str());
+#else
+    LOGR("capture: guest threads and memory into %s", dir.c_str());
+#endif
 }
 
 }  // namespace kernel

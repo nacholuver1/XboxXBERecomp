@@ -16,6 +16,8 @@
 // map one memfd (ideas from falk/crimson-skies-hrr-nx, MIT)
 #include <sys/mman.h>
 #include <unistd.h>
+
+#include <cerrno>
 #endif
 
 namespace mem {
@@ -101,11 +103,33 @@ bool Init() {
 // page commit map, one byte per 4 KB page
 static std::vector<uint8_t> g_committed(0x100000, 0);
 
+#ifndef _WIN32
+// Linux: check the whole page-rounded range [first, end) against the 4 GB reservation and the physical windows before it
+// touches host mappings (an oversized range would otherwise MAP_FIXED over the aliases or write past g_committed).
+// 0 = invalid, 1 = wholly inside one physical window (nothing to do), 2 = user range
+static int ClassifyRange(uint64_t first, uint64_t end) {
+    if (first >= end || end > (1ull << 32)) return 0;
+    uint64_t wins[2] = {kContiguousBase, kWriteCombineBase};
+    for (uint64_t w : wins) {
+        if (end <= w || first >= w + kPhysicalSize) continue;  // no overlap
+        return (first >= w && end <= w + kPhysicalSize) ? 1 : 0;
+    }
+    return 2;
+}
+#endif
+
 bool Commit(uint32_t va, uint32_t size) {
     if (!size || InPhysical(va)) return true;
     uint32_t first = va & ~(kPage - 1);
     uint64_t end = (uint64_t(va) + size + kPage - 1) & ~uint64_t(kPage - 1);
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+#ifndef _WIN32
+    int cls = ClassifyRange(first, end);
+    if (cls != 2) {
+        if (cls == 0) LOGE("memory: commit %08X+%X is outside the guest space or crosses a physical window", first, size);
+        return cls == 1;
+    }
+#endif
 #ifdef _WIN32
     if (!VirtualAlloc(g_base + first, size_t(end - first), MEM_COMMIT, PAGE_READWRITE)) {
 #else
@@ -126,8 +150,18 @@ void Decommit(uint32_t va, uint32_t size) {
 #ifdef _WIN32
     VirtualFree(g_base + first, size_t(end - first), MEM_DECOMMIT);
 #else
-    // decommitted pages read as zero when committed again, as on Windows
-    mmap(g_base + first, size_t(end - first), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+    int cls = ClassifyRange(first, end);
+    if (cls != 2) {
+        if (cls == 0) LOGE("memory: decommit %08X+%X is outside the guest space or crosses a physical window", first, size);
+        return;
+    }
+    // decommitted pages read as zero when committed again, as on Windows; on failure the pages stay as they were and
+    // the commit map is left alone, so it still matches the host
+    if (mmap(g_base + first, size_t(end - first), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) ==
+        MAP_FAILED) {
+        LOGE("memory: decommit %08X+%X failed (errno %d)", first, uint32_t(end - first), errno);
+        return;
+    }
 #endif
     for (uint64_t p = first; p < end; p += kPage) g_committed[size_t(p >> 12)] = 0;
 }

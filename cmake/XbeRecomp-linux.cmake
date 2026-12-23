@@ -47,7 +47,11 @@ function(add_xbe_image_linux target xbe)
     add_library(${target}_gen OBJECT ${GEN_SOURCES})
     set_target_properties(${target}_gen PROPERTIES CXX_EXTENSIONS OFF)
     target_include_directories(${target}_gen PRIVATE ${XBE_SDK_DIR}/runtime ${XBE_GEN_DIR})
-    target_compile_options(${target}_gen PRIVATE ${XBE_GEN_OPT} -fno-strict-aliasing -ffp-contract=off -w)
+    # flag parity with the Windows code DLL (cmake/XbeRecomp.cmake): the same freestanding headers (builtin math, no C
+    # library headers) and -nostdinc/-nostdinc++, so both builds see the same std:: functions in the generated code. The
+    # DLL's -fms-compatibility-version and -O2 are Windows/ABI specific; -O comes from XBE_GEN_OPT here.
+    target_include_directories(${target}_gen SYSTEM PRIVATE ${XBE_SDK_DIR}/runtime/cpu/freestanding)
+    target_compile_options(${target}_gen PRIVATE ${XBE_GEN_OPT} -fno-strict-aliasing -ffp-contract=off -nostdinc -nostdinc++ -w)
     target_compile_definitions(${target}_gen PRIVATE NDEBUG X86_GAME_CODE)
 
     add_executable(${target} ${RUNTIME_SOURCES} ${host_sources} ${XBE_HASH} $<TARGET_OBJECTS:${target}_gen>)

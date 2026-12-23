@@ -89,7 +89,7 @@ void NameHostThread(const char* name) {
 }
 
 // recompiled code nests host frames as deep as the guest's calls, give it room
-void Spawn(std::function<void()> fn) {
+bool Spawn(std::function<void()> fn) {
     auto* f = new std::function<void()>(std::move(fn));
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -101,8 +101,13 @@ void Spawn(std::function<void()> fn) {
         (*g)();
         return nullptr;
     };
-    if (pthread_create(&th, &attr, entry, f) != 0) delete f;
+    int err = pthread_create(&th, &attr, entry, f);
+    if (err != 0) {
+        delete f;
+        LOGE("thread: pthread_create failed (%d)", err);
+    }
     pthread_attr_destroy(&attr);
+    return err == 0;
 }
 #else
 void NameHostThread(const char* name) {
@@ -116,7 +121,7 @@ void NameHostThread(const char* name) {
 }
 
 // recompiled code nests host frames as deep as the guest's calls, give it room
-void Spawn(std::function<void()> fn) {
+bool Spawn(std::function<void()> fn) {
     auto* f = new std::function<void()>(std::move(fn));
     auto entry = [](void* p) -> DWORD {
         std::unique_ptr<std::function<void()>> g(static_cast<std::function<void()>*>(p));
@@ -125,6 +130,7 @@ void Spawn(std::function<void()> fn) {
     };
     HANDLE h = ::CreateThread(nullptr, 64u << 20, entry, f, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     if (h) ::CloseHandle(h);
+    return true;  // unchanged: a failed CreateThread was never reported on Windows
 }
 #endif
 
@@ -157,9 +163,9 @@ ThreadRef CreateThread(uint32_t stack_size, uint32_t tls_size, uint32_t system_r
     return t;
 }
 
-void StartThread(ThreadRef t) {
+bool StartThread(ThreadRef t) {
     Register(t);
-    Spawn([t] {
+    bool started = Spawn([t] {
         t_current = t;
         char name[32];
         std::snprintf(name, sizeof(name), "guest %X", t->id);
@@ -188,6 +194,13 @@ void StartThread(ThreadRef t) {
         Unregister(t.get());
         t_current.reset();
     });
+    if (!started) {
+        // no thread will ever run the callback: take the guest thread out again and tell the caller
+        Unregister(t.get());
+        std::lock_guard<std::mutex> lock(g_start_lock);
+        g_start.erase(t.get());
+    }
+    return started;
 }
 
 void StartHostThread(const char* name, std::function<void(X86Context&)> fn) {
@@ -196,14 +209,15 @@ void StartHostThread(const char* name, std::function<void(X86Context&)> fn) {
     SetupGuestBlocks(*t, 0x20000, 0x100);
     Bind(t, t->ethread);
     std::string n = name;
-    Spawn([t, fn, n] {
+    if (!Spawn([t, fn, n] {
         t_current = t;
         NameHostThread(n.c_str());
         X86Context ctx;
         InitContext(*t, ctx);
         fn(ctx);
         t_current.reset();
-    });
+    }))
+        LOGE("thread: could not start host thread %s", n.c_str());
 }
 
 void ExitThread(uint32_t code) {

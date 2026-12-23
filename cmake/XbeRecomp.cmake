@@ -93,6 +93,8 @@ file(GLOB XBE_RUNTIME_SOURCES CONFIGURE_DEPENDS ${XBE_SDK_DIR}/runtime/*/*.cpp)
 set_source_files_properties(${XBE_SDK_DIR}/runtime/core/input.cpp PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
 # a library for what only some games use, the rest never link it
 list(FILTER XBE_RUNTIME_SOURCES EXCLUDE REGEX "/app/(panel|focus_pause)\\.cpp$")
+# the Linux stand-ins (cmake/XbeRecomp-linux.cmake lists them itself) are not for the Windows build
+list(FILTER XBE_RUNTIME_SOURCES EXCLUDE REGEX "/runtime/linux/")
 add_library(xbe_optional STATIC ${XBE_SDK_DIR}/runtime/app/panel.cpp ${XBE_SDK_DIR}/runtime/app/focus_pause.cpp)
 target_include_directories(xbe_optional PRIVATE ${XBE_SDK_DIR}/runtime)
 target_include_directories(xbe_optional SYSTEM PRIVATE ${imgui_SOURCE_DIR})

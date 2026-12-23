@@ -835,7 +835,7 @@ KERNEL_EXPORT(255, PsCreateSystemThreadEx, 10) {
     ThreadRef t = CreateThread(stack ? stack : 0x10000, tls, system, start, context, suspended);
     if (handle_out) W32(handle_out, NewHandle(t));
     if (id_out) W32(id_out, t->id);
-    StartThread(t);
+    if (!StartThread(t)) return 0xC000009A;  // STATUS_INSUFFICIENT_RESOURCES
     return kSuccess;
 }
 
@@ -889,7 +889,7 @@ KERNEL_EXPORT(254, PsCreateSystemThread, 5) {
     ThreadRef t = CreateThread(0x10000, 0, 0, a[2], a[3], false);
     if (a[0]) W32(a[0], NewHandle(t));
     if (a[1]) W32(a[1], t->id);
-    StartThread(t);
+    if (!StartThread(t)) return 0xC000009A;  // STATUS_INSUFFICIENT_RESOURCES
     return kSuccess;
 }
 

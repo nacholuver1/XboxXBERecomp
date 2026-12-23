@@ -14,6 +14,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <cerrno>
 #include <unistd.h>
 #endif
 
@@ -64,7 +65,8 @@ uint32_t Disc::ReadAt(uint64_t at, void* out, uint32_t len) const {
     uint32_t done = 0;
     while (done < len) {
         ssize_t n = pread(int(file_), static_cast<uint8_t*>(out) + done, len - done, off_t(at + done));
-        if (n <= 0) break;
+        if (n < 0 && errno == EINTR) continue;  // interrupted by a signal: ask again
+        if (n <= 0) break;                       // 0 is the end of the file
         done += uint32_t(n);
     }
     return done;
