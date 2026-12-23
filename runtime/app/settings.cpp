@@ -85,6 +85,7 @@ void Load() {
     s.stereo_hud_depth = std::min(t["stereo_hud_depth"].value_or(s.stereo_hud_depth), 100u);
     s.stereo_crosshair_depth = std::clamp(t["stereo_crosshair_depth"].value_or(s.stereo_crosshair_depth), -1, 100);
     s.stereo_swap_eyes = t["stereo_swap_eyes"].value_or(s.stereo_swap_eyes);
+    s.leiasr_linear_weave = t["leiasr_linear_weave"].value_or(s.leiasr_linear_weave);
     s.xr_screen_width = std::clamp(t["xr_screen_width"].value_or(s.xr_screen_width), 100u, 1000u);
     s.xr_head_look = t["xr_head_look"].value_or(s.xr_head_look);
     s.xr_level_horizon = t["xr_level_horizon"].value_or(s.xr_level_horizon);
@@ -155,6 +156,7 @@ toml::table Table() {
                   {"stereo_hud_depth", int64_t(s.stereo_hud_depth)},
                   {"stereo_crosshair_depth", int64_t(s.stereo_crosshair_depth)},
                   {"stereo_swap_eyes", s.stereo_swap_eyes},
+                  {"leiasr_linear_weave", s.leiasr_linear_weave},
                   {"xr_screen_width", int64_t(s.xr_screen_width)},
                   {"xr_distance", int64_t(s.xr_distance)},
                   {"xr_head_look", s.xr_head_look},

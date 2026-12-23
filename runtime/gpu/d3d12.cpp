@@ -4212,6 +4212,7 @@ bool D3D12Backend::WeaveEyes(int left, int right, D3D12_CPU_DESCRIPTOR_HANDLE bb
     }
     Transition(pair, post_[kPostPair].state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     cl_->OMSetRenderTargets(1, &bb, FALSE, nullptr);
+    weaver_->SetLinear(app::Get().leiasr_linear_weave);
     bool woven = (weaver_input_ == pair || weaver_->SetInput(pair, view_w_, view_h_)) &&
                  weaver_->Weave(cl_.Get(), bb_w_, bb_h_);
     weaver_input_ = woven ? pair : nullptr;

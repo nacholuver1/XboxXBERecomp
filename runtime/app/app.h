@@ -33,6 +33,7 @@ struct Settings {
     uint32_t stereo_hud_depth = 0;    // the HUD's depth: 0 on the screen, 100 at the horizon
     int32_t stereo_crosshair_depth = -1;  // the crosshair's, the same way; -1 by the output (CrosshairDepth)
     bool stereo_swap_eyes = false;
+    bool leiasr_linear_weave = true;  // LeiaSR: the views woven in linear light, off as gamma encoded values
     uint32_t xr_screen_width = 320;   // OpenXR output: the floating screen's width, centimetres
     uint32_t xr_distance = 250;       // and its distance from the player, centimetres
     bool xr_head_look = false;        // OpenXR: the head turns the view of the world (experimental, off keeps the floating screen)

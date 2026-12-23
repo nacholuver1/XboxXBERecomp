@@ -10,6 +10,7 @@
 #include <d3d12.h>
 #include <shlobj.h>
 
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <typeindex>
@@ -121,7 +122,8 @@ std::vector<std::filesystem::path> Candidates() {
     std::vector<std::filesystem::path> dirs;
     wchar_t* files = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &files))) {
-        for (const wchar_t* sub : {L"Acer\\SpatialLabs\\Platform\\bin", L"LeiaSR\\Platform\\bin",
+        // LeiaSR's own folder first: its service runs from there, and a display maker's copy beside it may be older
+        for (const wchar_t* sub : {L"LeiaSR\\Platform\\bin", L"Acer\\SpatialLabs\\Platform\\bin",
                                    L"Simulated Reality\\Platform\\bin", L"Samsung\\Simulated Reality\\Platform\\bin"})
             dirs.push_back(std::filesystem::path(files) / sub);
     }
@@ -132,6 +134,19 @@ std::vector<std::filesystem::path> Candidates() {
     DWORD n = SearchPathW(path.data(), kWeaverDll, nullptr, MAX_PATH, found, nullptr);
     if (n && n < MAX_PATH) dirs.push_back(std::filesystem::path(found).parent_path());
     return dirs;
+}
+
+// a loaded DLL's file version, "1.34.10.48657", "?" without one
+std::string FileVersion(HMODULE m) {
+    constexpr size_t kFixedInfo = 40;  // VS_VERSIONINFO: three words and L"VS_VERSION_INFO" come first, then aligned
+    HRSRC r = FindResourceW(m, MAKEINTRESOURCEW(VS_VERSION_INFO), RT_VERSION);
+    HGLOBAL g = r && SizeofResource(m, r) >= kFixedInfo + sizeof(VS_FIXEDFILEINFO) ? LoadResource(m, r) : nullptr;
+    const auto* bytes = g ? static_cast<const uint8_t*>(LockResource(g)) : nullptr;
+    VS_FIXEDFILEINFO v{};
+    if (bytes) std::memcpy(&v, bytes + kFixedInfo, sizeof(v));
+    if (v.dwSignature != VS_FFI_SIGNATURE) return "?";
+    return std::to_string(HIWORD(v.dwFileVersionMS)) + "." + std::to_string(LOWORD(v.dwFileVersionMS)) + "." +
+           std::to_string(HIWORD(v.dwFileVersionLS)) + "." + std::to_string(LOWORD(v.dwFileVersionLS));
 }
 
 // loaded once and kept: the runtime's threads may outlive a context
@@ -165,7 +180,7 @@ const Runtime* Load(std::string& error) {
             error = "LeiaSR: the installed runtime is too old, update the display's software";
             continue;
         }
-        LOGR("leiasr: runtime in %ls", dir.c_str());
+        LOGR("leiasr: runtime %s in %ls", FileVersion(core).c_str(), dir.c_str());
         rt = r;
         return &rt;
     }
@@ -221,7 +236,10 @@ public:
                 return false;
             }
             weaver_->setOutputFormat(DXGI_FORMAT_B8G8R8A8_UNORM);
-            weaver_->setShaderSRGBConversion(false, false);  // gamma encoded bytes in, the same out
+            // the eye positions brought up to date for frames already on their way, where the runtime can: 1.34.10 leaves
+            // it off for Direct3D 12
+            Guard([&] { weaver_->enableLateLatching(true); });
+            CheckLateLatching();
             rt_.initialize(context_);  // after the weaver: it starts the eye tracking the weaver asked for
         } catch (const std::exception& e) {
             LOGE("leiasr: %s", e.what());
@@ -240,6 +258,15 @@ public:
         });
     }
 
+    // in linear light, as Leia's samples do, the weaver's crosstalk correction takes away the other eye's light in the
+    // amount it leaks, and bright edges ghost less
+    void SetLinear(bool on) override {
+        if (linear_ == int(on)) return;
+        linear_ = on;
+        if (Guard([&] { weaver_->setShaderSRGBConversion(on, on); }))
+            LOGR("leiasr: woven %s", on ? "in linear light" : "as gamma encoded values");
+    }
+
     bool Weave(ID3D12GraphicsCommandList* list, uint32_t w, uint32_t h) override {
         return Guard([&] {
             D3D12_VIEWPORT vp{0, 0, float(w), float(h), 0, 1};
@@ -251,6 +278,7 @@ public:
             weaver_->setViewport(vp);
             weaver_->setScissorRect(scissor);
             weaver_->weave();
+            if (++weaves_ % kLatchCheckEvery == 0) CheckLateLatching();
         });
     }
 
@@ -267,6 +295,17 @@ public:
     }
 
 private:
+    // the runtime decides: it may not have late latching for Direct3D 12, and says it turns it off when it counts too
+    // many frames in flight
+    void CheckLateLatching() {
+        Guard([&] {
+            bool on = weaver_->isLateLatchingEnabled();
+            if (latching_ == int(on)) return;
+            latching_ = on;
+            LOGR("leiasr: late latching %s", on ? "on" : "off");
+        });
+    }
+
     template <typename F>
     bool Guard(F&& f) {
         try {
@@ -285,6 +324,10 @@ private:
     SR::SRContext* context_ = nullptr;
     SR::IDisplay* display_ = nullptr;  // the context's
     SR::IDX12Weaver1* weaver_ = nullptr;
+    static constexpr uint64_t kLatchCheckEvery = 60;  // weaves
+    uint64_t weaves_ = 0;
+    int latching_ = -1;  // as last logged, -1 not yet
+    int linear_ = -1;    // as last set, -1 not yet
 };
 
 }  // namespace
