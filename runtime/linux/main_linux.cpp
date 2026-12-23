@@ -16,6 +16,7 @@
 #include "core/log.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
+#include "linux/crash_linux.h"
 #include "linux/paths_linux.h"
 #include "linux/window_linux.h"
 
@@ -47,6 +48,7 @@ int main(int argc, char** argv) {
     const std::filesystem::path data = linuxpaths::DataDir();
     const std::string log_dir = (data / "logs").string();
     logx::Init(log_dir, log, false);
+    linuxcrash::Install(log_dir.c_str());
     LOGR("folders: data %s, settings %s%s", data.string().c_str(), linuxpaths::ConfigDir().string().c_str(),
          linuxpaths::Overridden() ? " (portable or launcher folder)" : "");
     app::Load();
