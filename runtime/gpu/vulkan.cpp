@@ -386,6 +386,7 @@ struct Image {
     VkImageView view = VK_NULL_HANDLE;    // what shaders read: the colour, or a depth image's depth
     VkImageView attach = VK_NULL_HANDLE;  // a depth image's depth and stencil as an attachment
     VkImageView stencil = VK_NULL_HANDLE;  // a depth image's stencil in green, made when ReadStencil first asks
+    VkImageView opaque = VK_NULL_HANDLE;   // a colour image read with alpha 1, made when OpaqueView first asks
     Allocation mem;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -455,6 +456,7 @@ struct Tex {
     uint32_t h = 0;
     uint64_t sig = 0;
     uint64_t frame = 0;
+    uint64_t epoch = 0;    // DirtyEpoch at the last check: a lock since then means checking again
     uint64_t palette = 0;  // hash of the colours a P8 texture was decoded with
     Tex* swap = nullptr;        // the texture pack's image drawn in its place
     uint64_t pack_key = 0;      // its pack image is still loading
@@ -684,6 +686,7 @@ private:
     Picture* EnsureStencilPicture(const Target& t);
     Pic* ShownPicture(Target* t);
     VkImageView EnsureStencilView(Image& img);
+    VkImageView OpaqueView(Image& img);
     bool FillPicture(Image& img, DXGI_FORMAT fmt, const void* pixels, uint32_t pitch);
     bool DrawPass(const PassInfo& p, Image& out);
     void Resolve(Target& t) {
@@ -1509,6 +1512,7 @@ void VulkanBackend::DestroyImage(Image& i) {
     if (i.view) vkDestroyImageView(device_, i.view, nullptr);
     if (i.attach) vkDestroyImageView(device_, i.attach, nullptr);
     if (i.stencil) vkDestroyImageView(device_, i.stencil, nullptr);
+    if (i.opaque) vkDestroyImageView(device_, i.opaque, nullptr);
     if (i.image) vkDestroyImage(device_, i.image, nullptr);
     memory_.Free(i.mem);
     i = {};
@@ -1839,6 +1843,21 @@ Picture* VulkanBackend::EnsureStencilPicture(const Target& t) {
     }
     if (!stencil_) stencil_ = MakePicture(t.w, t.h, DXGI_FORMAT_R8_UNORM, nullptr, 0);
     return stencil_;
+}
+
+// X1R5G5B5, R5G6B5, X8R8G8B8, swizzled and linear: colour formats with no alpha
+static bool NoAlphaFormat(uint32_t f) { return f == 0x03 || f == 0x05 || f == 0x07 || f == 0x11 || f == 0x1C || f == 0x1E; }
+
+VkImageView VulkanBackend::OpaqueView(Image& img) {
+    if (img.opaque) return img.opaque;
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = img.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = img.format;
+    vi.components.a = VK_COMPONENT_SWIZZLE_ONE;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(device_, &vi, nullptr, &img.opaque) != VK_SUCCESS) img.opaque = VK_NULL_HANDLE;
+    return img.opaque;
 }
 
 // Direct3D reads a depth buffer's stencil in green, a Vulkan stencil view has it in red
@@ -2457,13 +2476,20 @@ VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const Te
         info.flags |= kTexWide;
     }
     if (hooks_) hooks_->Sampled(d, &t, 0, info);
+    // read through a format without alpha (X8R8G8B8 and the like) the console's alpha is 1, whatever the draws left in
+    // the host target's alpha (Crimson Skies' boost blur took the back buffer's alpha as its blend weight and kept part
+    // of the previous frames: a ghost image)
+    const bool opaque = !t.depth && NoAlphaFormat(d.format);
     // the console reads the pixels it is about to overwrite: give the draw a copy
-    if (feedback) return Feedback(t);
+    if (feedback) {
+        VkImageView copy = Feedback(t);
+        return copy && opaque ? OpaqueView(t.fb) : copy;
+    }
     if (t.depth) info.shadow = ShadowDepthKind(d.format);
     Image* r = Flat(t);
     if (!r) return VK_NULL_HANDLE;
     Transition(*r, kReadOnly);
-    return r->view;
+    return opaque ? OpaqueView(*r) : r->view;
 }
 
 bool SameTexture(const Tex& tx, const TextureDesc& d) {
@@ -2483,14 +2509,23 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     uint32_t total = TotalSize(d);
     bool same = SameTexture(tx, d);
     if (!same && !CreateTexture(tx, d, fi, key)) return VK_NULL_HANDLE;
-    // cheap change check once per frame: lock epochs plus a sample of the bytes
-    if (tx.frame != presents_ + 1 || !same || tx.palette != palette.hash) {
-        tx.frame = presents_ + 1;
-        tx.palette = palette.hash;
+    // cheap change check once per frame, and again after a lock: a title that refills one texture between draws
+    // (Crimson Skies draws each line of menu text through the same one) locks it each time
+    const uint64_t epoch = DirtyEpoch(d.data);
+    if (tx.frame != presents_ + 1 || !same || tx.palette != palette.hash || tx.epoch != epoch) {
         const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
         auto perf_t = PerfClock::now();
-        uint64_t sig = MemSig(d.data, total) ^ DirtyEpoch(d.data) ^ palette.hash;
+        const uint64_t sig = MemSig(d.data, total) ^ epoch ^ palette.hash;
         g_perf.sig += PerfMs(perf_t);
+        // the texture copies run before all of the frame's draws (Frame::upload), so an image a draw of this frame
+        // already reads is left as it is and the new bytes go into a new one (the old one is freed with the frame)
+        if (same && sig != tx.sig && tx.frame == presents_ + 1) {
+            if (!CreateTexture(tx, d, fi, key)) return VK_NULL_HANDLE;
+            same = false;
+        }
+        tx.frame = presents_ + 1;
+        tx.epoch = epoch;
+        tx.palette = palette.hash;
         if (sig != tx.sig || !same) {
             PerfScope perf_up{g_perf.texup};
             g_perf.texups++;
@@ -2505,6 +2540,16 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
     const Tex& drawn = tx.swap ? *tx.swap : tx;
     stages.levels[stage] = drawn.levels;
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
+    // a bump env stage reading these texels may decode du dv per texel before it blends them (sbumpt), as in the D3D12
+    // backend: only the game's own 8 bit texels, bilinear min and mag, mips off or linear, base level 0, no bias
+    const auto& tss = s.tss[size_t(stage)];
+    constexpr uint32_t kBilinear = 2;  // D3DTEXF_LINEAR
+    const bool bytes8 = d.format == 0x06 || d.format == 0x12 || d.format == 0x3A || d.format == 0x3B || d.format == 0x3C ||
+                        d.format == 0x3F || d.format == 0x40 || d.format == 0x41;  // 8 bit channels, kept as they are
+    if (!tx.swap && !d.sign && bytes8 && tss[kTssMinFilter] == kBilinear && tss[kTssMagFilter] == kBilinear &&
+        (tss[kTssMipFilter] == 0 || tss[kTssMipFilter] == kBilinear) && tss[kTssMaxMipLevel] == 0 &&
+        Bits(tss[kTssMipLodBias]) == 0.0f)
+        info.flags2 |= kTexBumpBase;
     info.flags |= uint8_t(d.sign * kTexSign);
     if (hooks_) hooks_->Sampled(d, nullptr, tx.flags, info);
     return drawn.img.view;
@@ -2788,15 +2833,28 @@ VkShaderModule VulkanBackend::EnsurePointShader(bool sprite) {
     return code ? EnsureModule(h, code) : VK_NULL_HANDLE;
 }
 
+// fit_hud, as D3D12Backend's HudFit: the present stretches the 4:3 frame to a wider output, so each 2D draw is narrowed
+// back about the screen's center (the game's hooks already move its world markers to suit). Draws across most of the
+// width, targets of other shapes and draws that read a rendered image are left alone. hud also has to be set when
+// nothing is narrowed: the vertex shader applies it to all pretransformed vertices, and zeros collapse them to a point
+static void HudFit(const Assembled& a, GuestExtent size, const DrawTextures& stages, float hud[4]) {
+    hud[0] = 1;
+    hud[1] = 0;
+    hud[2] = 1;
+    hud[3] = 0;
+    if (!a.pretransformed || !app::Get().fit_hud || size.w * 3 != size.h * 4) return;
+    for (int i = 0; i < 4; i++)
+        if (stages.rt[i] && !stages.info[i].shadow) return;
+    float k = (4.0f / 3.0f) / app::PresentAspect();
+    float w = float(size.w);
+    if (k > 0.999f || a.x_max - a.x_min >= 0.9f * w) return;
+    hud[0] = k;  // x' = anchor + (x - anchor) * k
+    hud[1] = w / 2 * (1 - k);
+}
+
 // false when the ring has no room left for them
 bool VulkanBackend::UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k,
                                     const DrawTextures& stages, GuestExtent size, DrawConstants& c, Bindings& b) {
-    // pretransformed vertices (the screen space 2D and the movies) go through hud's scale and offset in the vertex shader:
-    // identity here, as D3D12Backend's HudFit leaves it; zeros collapse every such draw to a point
-    c.hud[0] = 1;
-    c.hud[1] = 0;
-    c.hud[2] = 1;
-    c.hud[3] = 0;
     FillSurfaceConstants(s, size, c);
     // points: host pixels per console pixel, also keeps them off the far edge pull out of screen passes
     if (k.topo == uint32_t(Topology::Points)) c.surf[3] = TargetScale();
@@ -2908,6 +2966,15 @@ SamplerDesc StageSampler(const State& s, int i, const DrawTextures& stages, bool
         sd.mip = VK_SAMPLER_MIPMAP_MODE_NEAREST;
         sd.compare = CmpFunc(s.rs[kRsShadowFunc]);
         sd.aniso = 1;
+        // the border is a depth the sampler compares as it stands: in reversed depth it reverses too, or a white border
+        // (the far plane, so nothing outside the shadow map is shadowed) shadows everything around the map
+        // grey with alpha 1: only red is compared, and without custom border colours another colour would be snapped
+        // to a built in one with the wrong red
+        if (border && g_reversed_depth) {
+            const float r = 1.0f - sd.border[0];
+            sd.border[0] = sd.border[1] = sd.border[2] = r;
+            sd.border[3] = 1.0f;
+        }
     }
     return sd;
 }
@@ -3055,6 +3122,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     GuestExtent size;
     SurfaceSize(bound_rt_ ? s.rt : s.zs, size.w, size.h);
     DrawConstants c{};
+    HudFit(a, size, stages, c.hud);
     if (sh.quad) FillQuadConstants(a, c);
     Bindings b{};
     if (!UploadConstants(s, sh, k, stages, size, c, b)) return skip("no room for its constants");
