@@ -5,6 +5,7 @@
 #include <SDL3/SDL_vulkan.h>
 
 #include "core/log.h"
+#include "linux/paths_linux.h"
 
 namespace input {
 void PublishKeyboard();  // input_linux.cpp
@@ -24,8 +25,20 @@ void StoreSize() {
 }
 }  // namespace
 
+#ifdef __APPLE__
+std::string VulkanLibrary() {
+    if (const char* e = SDL_getenv("XBE_VULKAN_LIB"); e && *e) return e;
+    std::error_code ec;
+    std::filesystem::path own = linuxpaths::SelfExe().parent_path() / "libMoltenVK.dylib";
+    return std::filesystem::exists(own, ec) ? own.string() : "libMoltenVK.dylib";
+}
+#endif
+
 bool Open(uint32_t width, uint32_t height, const char* title) {
     // SDL_VIDEO_DRIVER chooses between Wayland and X11; without it SDL tries Wayland first
+#ifdef __APPLE__
+    SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, VulkanLibrary().c_str());
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         LOGE("window: SDL_Init failed: %s", SDL_GetError());
         return false;
@@ -89,7 +102,24 @@ std::vector<const char*> InstanceExtensions() {
 
 bool CreateSurface(void* instance, uint64_t& surface) {
     VkSurfaceKHR s = nullptr;
+#ifdef __APPLE__
+    // the surface's Metal view belongs to AppKit, which only the main thread (in Pump) may touch
+    struct Ask {
+        VkInstance instance;
+        VkSurfaceKHR surface = nullptr;
+        std::string error;
+    } ask{reinterpret_cast<VkInstance>(instance), nullptr, {}};
+    auto make = [](void* p) {
+        Ask& a = *static_cast<Ask*>(p);
+        if (!SDL_Vulkan_CreateSurface(g_window, a.instance, nullptr, &a.surface)) a.error = SDL_GetError();
+    };
+    const bool made = g_window && SDL_RunOnMainThread(make, &ask, true) && ask.surface;
+    s = ask.surface;
+    if (!ask.error.empty()) SDL_SetError("%s", ask.error.c_str());
+    if (!made) {
+#else
     if (!g_window || !SDL_Vulkan_CreateSurface(g_window, reinterpret_cast<VkInstance>(instance), nullptr, &s)) {
+#endif
         LOGE("window: SDL_Vulkan_CreateSurface failed: %s", SDL_GetError());
         return false;
     }

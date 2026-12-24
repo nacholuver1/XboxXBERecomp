@@ -4,6 +4,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -125,6 +129,19 @@ std::filesystem::path Xdg(const char* var, const char* fallback) {
     return home / fallback / kFolder;
 }
 }  // namespace
+
+std::filesystem::path SelfExe() {
+    std::error_code ec;
+#ifdef __APPLE__
+    char buf[4096];
+    uint32_t size = sizeof(buf);
+    if (_NSGetExecutablePath(buf, &size) != 0) return {};
+    std::filesystem::path self = std::filesystem::canonical(buf, ec);
+#else
+    std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", ec);
+#endif
+    return ec ? std::filesystem::path() : self;
+}
 
 bool Overridden() { return Get().mode != Mode::Xdg; }
 

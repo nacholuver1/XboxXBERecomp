@@ -96,7 +96,11 @@ void MarkExited(Thread& t, uint32_t code) {
 void NameHostThread(const char* name) {
     char n[16];  // Linux keeps 15 characters
     std::snprintf(n, sizeof(n), "%s", name);
+#ifdef __APPLE__
+    pthread_setname_np(n);
+#else
     pthread_setname_np(pthread_self(), n);
+#endif
 }
 
 // recompiled code nests host frames as deep as the guest's calls, give it room

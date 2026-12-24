@@ -280,6 +280,9 @@ void EnsureProgramHash(const State& s);
 uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh);
 std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh);
 std::string SpriteHlsl();
+// a vertex shader that draws each point as SpriteHlsl or PointHlsl would, for a GPU without geometry shaders: an
+// instance per point, four strip vertices each
+std::string PointQuadHlsl(std::string vertex_hlsl, bool sprite);
 void KeyBlend(const State& s, PsoKey& k);
 // an unblended draw with no pixel shader or depth test
 bool PlainCopy(const State& s);

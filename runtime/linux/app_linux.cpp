@@ -80,9 +80,8 @@ Renderer DefaultRenderer() { return Renderer::Vulkan; }
 
 std::filesystem::path ExeDir() {
     static const std::filesystem::path dir = [] {
-        std::error_code ec;
-        auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
-        return ec ? std::filesystem::current_path() : self.parent_path();
+        auto self = linuxpaths::SelfExe();
+        return self.empty() ? std::filesystem::current_path() : self.parent_path();
     }();
     return dir;
 }
@@ -139,7 +138,17 @@ void WaitForFocus() {}
 bool PrepareGameCode(const GameFiles&) { return dispatch::Load({}); }
 
 void LogSystem() {
-    LOGR("System: Linux x86-64, %u cores, %s renderer, %s audio", std::thread::hardware_concurrency(),
+#ifdef __APPLE__
+    const char* system = "macOS";
+#else
+    const char* system = "Linux";
+#endif
+#if defined(__aarch64__)
+    const char* cpu = "arm64";
+#else
+    const char* cpu = "x86-64";
+#endif
+    LOGR("System: %s %s, %u cores, %s renderer, %s audio", system, cpu, std::thread::hardware_concurrency(),
          linuxwin::g_use_vulkan ? "Vulkan" : "null (headless)", linuxaudio::Name());
 }
 

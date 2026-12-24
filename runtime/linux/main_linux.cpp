@@ -34,6 +34,9 @@ int main(int argc, char** argv) {
     int render_percent = 0;  // 0: as settings.toml says
     bool relaunched = false;  // kernel::Relaunch started this image again: the session and its log carry on
     const char* renderer = std::getenv("XBE_RENDERER");
+#ifdef __APPLE__
+    if (!renderer) renderer = "vulkan";  // started by itself, without the Linux first-start driver that asks for it
+#endif
     const char* audio_out = nullptr;
     for (int i = 1; i < argc; i++) {
         if (!std::strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = std::atoi(argv[++i]);
@@ -64,6 +67,12 @@ int main(int argc, char** argv) {
     // the sound follows the renderer unless --audio says: a window plays sound, a headless run drops it
     const bool sdl_audio = audio_out ? !std::strcmp(audio_out, "sdl") : linuxwin::g_use_vulkan.load();
     linuxaudio::g_output = sdl_audio ? linuxaudio::Output::Sdl : linuxaudio::Output::Null;
+#ifdef __APPLE__
+    // the shader compiler beside the executable, unless XBE_DXC_DIR names another
+    const std::filesystem::path own = linuxpaths::SelfExe().parent_path();
+    std::error_code own_ec;
+    if (std::filesystem::exists(own / "libdxcompiler.dylib", own_ec)) setenv("XBE_DXC_DIR", own.c_str(), 0);
+#endif
     std::signal(SIGPIPE, SIG_IGN);
     std::signal(SIGINT, OnSignal);
     std::signal(SIGTERM, OnSignal);

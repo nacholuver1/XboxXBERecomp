@@ -2,6 +2,8 @@
 
 #ifndef _WIN32
 #include <dlfcn.h>
+
+#include "linux/window_linux.h"
 #endif
 
 namespace gpu {
@@ -21,8 +23,12 @@ bool LoadVulkan() {
     auto proc = reinterpret_cast<void*>(GetProcAddress(dll, "vkGetInstanceProcAddr"));
 #else
     static void* dll = [] {
+#ifdef __APPLE__
+        return dlopen(linuxwin::VulkanLibrary().c_str(), RTLD_NOW | RTLD_LOCAL);
+#else
         void* h = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
         return h ? h : dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+#endif
     }();
     if (!dll) return false;
     auto proc = dlsym(dll, "vkGetInstanceProcAddr");

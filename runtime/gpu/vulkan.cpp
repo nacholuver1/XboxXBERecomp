@@ -78,6 +78,14 @@ constexpr VkImageUsageFlags kDepthUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMEN
 constexpr VkColorComponentFlags kAllChannels =
     VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
 
+// Metal, and so MoltenVK, has no geometry shaders: there a point is an instance of a quad (PointQuadHlsl)
+#ifdef __APPLE__
+constexpr bool kPointQuads = true;
+#else
+constexpr bool kPointQuads = false;
+#endif
+constexpr uint64_t kPointQuadSalt = 0xA5A500000000;  // the PointQuadHlsl variant's cache key, apart from VertexKey's salts
+
 // Vulkan renderers started and not yet gone: VulkanSupported leaves the loaded functions to them
 std::atomic<int> g_started{0};
 
@@ -985,7 +993,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
 #ifdef _WIN32
         LOGE("vulkan: vulkan-1.dll not found");
 #else
-        LOGE("vulkan: libvulkan.so.1 not found");
+        LOGE("vulkan: the Vulkan library (libvulkan.so.1, on macOS libMoltenVK.dylib) was not found");
 #endif
         return false;
     }
@@ -1102,12 +1110,21 @@ bool VulkanBackend::CreateInstance() {
     vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
     std::vector<VkExtensionProperties> available(n);
     vkEnumerateInstanceExtensionProperties(nullptr, &n, available.data());
+#ifdef __APPLE__
+    // a Vulkan loader hides MoltenVK unless asked for portability drivers; MoltenVK on its own knows no such thing
+    const bool portability = HasExtension(available, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+    std::erase_if(extensions, [](const char* e) { return !std::strcmp(e, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME); });
+    if (portability) extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+#endif
     colorspace_ext_ = HasExtension(available, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     if (colorspace_ext_) extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo = &ai;
     ci.enabledExtensionCount = uint32_t(extensions.size());
     ci.ppEnabledExtensionNames = extensions.data();
+#ifdef __APPLE__
+    if (portability) ci.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+#endif
     if (vkCreateInstance(&ci, nullptr, &instance_) != VK_SUCCESS) {
         instance_ = VK_NULL_HANDLE;
         LOGE("vulkan: no instance");
@@ -1172,7 +1189,7 @@ bool Usable(VkPhysicalDevice pd, const VkPhysicalDeviceProperties& p) {
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
     VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
     vkGetPhysicalDeviceFeatures2(pd, &f);
-    return f.features.textureCompressionBC && f.features.geometryShader && f12.timelineSemaphore &&
+    return f.features.textureCompressionBC && (f.features.geometryShader || kPointQuads) && f12.timelineSemaphore &&
            f13.dynamicRendering && f13.synchronization2;
 }
 
@@ -1245,6 +1262,9 @@ bool VulkanBackend::CreateDevice() {
 
     std::vector<const char*> names = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
     if (custom_border_) names.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+#ifdef __APPLE__
+    if (HasExtension(ext, "VK_KHR_portability_subset")) names.push_back("VK_KHR_portability_subset");
+#endif
     VkPhysicalDeviceCustomBorderColorFeaturesEXT want_border{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     want_border.customBorderColors = want_border.customBorderColorWithoutFormat = VK_TRUE;
@@ -1254,7 +1274,7 @@ bool VulkanBackend::CreateDevice() {
     if (custom_border_) want.f13.pNext = &want_border;
     VkPhysicalDeviceFeatures& f = want.f.features;
     f.textureCompressionBC = VK_TRUE;
-    f.geometryShader = VK_TRUE;
+    f.geometryShader = !kPointQuads;
     f.samplerAnisotropy = aniso_;
     f.fillModeNonSolid = wireframe_;
     // vertices past a buffer's end read zero, as Direct3D's do
@@ -1322,8 +1342,7 @@ void VulkanBackend::OpenPipelineCache() {
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     cache_file_ = dir / (std::filesystem::path(exe).stem().wstring() + L"_vulkan.bin");
 #else
-    std::error_code self_ec;
-    cache_file_ = dir / (std::filesystem::read_symlink("/proc/self/exe", self_ec).stem().string() + "_vulkan.bin");
+    cache_file_ = dir / (linuxpaths::SelfExe().stem().string() + "_vulkan.bin");
 #endif
     std::vector<uint8_t> data;
     if (FILE* f = _wfopen(cache_file_.c_str(), L"rb")) {
@@ -2415,6 +2434,7 @@ void VulkanBackend::EnsureVertexShader(const State& s, const Assembled& a, DrawS
     }
     std::string src = ReversedDepthHlsl(VertexHlsl(s, a, sh));
     if (sh.quad) src = QuadHlsl(std::move(src));
+    if (kPointQuads && a.topology == gpu::Topology::Points) src = PointQuadHlsl(std::move(src), sh.sprite);
     g_perf.shaders++;
     sh.vh = shaders_.Register(std::move(src), "main", "vs_6_0");
     shader_src_[sh.vkey] = sh.vh;
@@ -2763,8 +2783,8 @@ VkPipeline VulkanBackend::CreatePipeline(const PsoKey& k) {
     bool points = k.topo == uint32_t(Topology::Points);
     VkShaderModule vm = EnsureModule(k.vs, vs);
     VkShaderModule pm = EnsureModule(k.ps, ps);
-    VkShaderModule gm = points ? EnsurePointShader(k.sprite != 0) : VK_NULL_HANDLE;
-    if (!vm || !pm || (points && !gm)) return VK_NULL_HANDLE;
+    VkShaderModule gm = points && !kPointQuads ? EnsurePointShader(k.sprite != 0) : VK_NULL_HANDLE;
+    if (!vm || !pm || (points && !gm && !kPointQuads)) return VK_NULL_HANDLE;
     // ATTR0 to ATTR15 in register order, as the vertex shaders declare their inputs
     VkVertexInputAttributeDescription attrs[16];
     VkVertexInputBindingDescription binds[16];
@@ -2778,7 +2798,9 @@ VkPipeline VulkanBackend::CreatePipeline(const PsoKey& k) {
         na++;
         nb = std::max(nb, buffer + 1);
     }
-    for (uint32_t b = 0; b < nb; b++) binds[b] = {b, 0, VK_VERTEX_INPUT_RATE_VERTEX};
+    for (uint32_t b = 0; b < nb; b++) {
+        binds[b] = {b, 0, points && kPointQuads ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
+    }
     VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     input.vertexBindingDescriptionCount = nb;
     input.pVertexBindingDescriptions = binds;
@@ -2816,7 +2838,9 @@ VkPipeline VulkanBackend::CreatePipeline(const PsoKey& k) {
     blend.colorWriteMask = k.wmask;
 
     uint32_t dynamic = nb ? uint32_t(std::size(kDrawDynamic)) : kDrawDynamicNoVertices;
-    PipelineParts parts{.vs = vm, .gs = gm, .ps = pm, .input = &input, .topology = TopologyClass(k.topo),
+    const VkPrimitiveTopology topology =
+        points && kPointQuads ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : TopologyClass(k.topo);
+    PipelineParts parts{.vs = vm, .gs = gm, .ps = pm, .input = &input, .topology = topology,
                         .raster = &rs, .depth = &ds, .blend = k.has_rt ? &blend : nullptr,
                         .color = k.has_rt ? Vk(DXGI_FORMAT(k.rtfmt)) : VK_FORMAT_UNDEFINED,
                         .depth_format = k.has_ds ? kDepthVk : VK_FORMAT_UNDEFINED,
@@ -3038,6 +3062,17 @@ void VulkanBackend::DrawGeometry(const Assembled& a) {
         strides[i] = b.stride;
     }
     if (a.buffer_count) vkCmdBindVertexBuffers2(Cmd(), 0, a.buffer_count, bufs, offsets, nullptr, strides);
+    if (kPointQuads && a.topology == gpu::Topology::Points) {
+        // an instance per point, its four corners made from the vertex number (PointQuadHlsl)
+        vkCmdSetPrimitiveTopology(Cmd(), VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+        if (!a.index_count) vkCmdDraw(Cmd(), 4, a.draw_count, 0, 0);
+        for (uint32_t i = 0; i < a.index_count; i++) {
+            uint32_t index = a.index16 ? static_cast<const uint16_t*>(a.index_src)[i]
+                                       : static_cast<const uint32_t*>(a.index_src)[i];
+            vkCmdDraw(Cmd(), 4, 1, 0, uint32_t(int32_t(index) + a.base_vertex));
+        }
+        return;
+    }
     vkCmdSetPrimitiveTopology(Cmd(), Topology(a));
     if (!a.index_count) {
         vkCmdDraw(Cmd(), a.draw_count, 1, 0, 0);
@@ -3098,6 +3133,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     DrawShaders sh = ClassifyShaders(s, a, count);
     if (sh.prog) EnsureProgramHash(s);
     sh.vkey = VertexKey(s, a, sh);
+    if (kPointQuads && a.topology == gpu::Topology::Points) sh.vkey ^= kPointQuadSalt;
     EnsureVertexShader(s, a, sh);
 
     // stage textures, then the pixel shader made for them

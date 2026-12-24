@@ -576,7 +576,11 @@ private:
                 reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"))))
             set(GetCurrentThread(), L"render");
 #else
+#ifdef __APPLE__
+        pthread_setname_np("render");
+#else
         pthread_setname_np(pthread_self(), "render");
+#endif
 #endif
         for (;;) {
             Batch* b;
