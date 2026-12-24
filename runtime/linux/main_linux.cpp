@@ -1,9 +1,11 @@
-// Linux: the entry point. <exe> <game path> [--seconds N] [--renderer null|vulkan] [--audio null|sdl]: finds the game (a disc image or a
+// Linux: the entry point. <exe> <game path> [--seconds N] [--renderer null|vulkan] [--audio null|sdl] [--render-percent N]: finds the game (a disc image or a
 // folder), boots the guest and keeps the main thread for the window's events (Vulkan) or just the clock (null).
 // A SIGINT, SIGTERM or a closed window ends the run through the same clean exit as --seconds.
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -29,11 +31,8 @@ void OnSignal(int) { g_signal.store(true); }
 
 int main(int argc, char** argv) {
     int seconds = 0;
-    bool relaunched = false;  // by kernel::Relaunch: the log goes on
-#ifdef __APPLE__
-    kernel::g_arguments.assign(argv, argv + argc);
-    for (int i = 1; i < argc; i++) relaunched |= !std::strcmp(argv[i], "--relaunched");
-#endif
+    int render_percent = 0;  // 0: as settings.toml says
+    bool relaunched = false;  // kernel::Relaunch started this image again: the session and its log carry on
     const char* renderer = std::getenv("XBE_RENDERER");
 #ifdef __APPLE__
     if (!renderer) renderer = "vulkan";  // started by itself, without the Linux first-start driver that asks for it
@@ -43,6 +42,17 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--renderer") && i + 1 < argc) renderer = argv[++i];
         else if (!std::strcmp(argv[i], "--audio") && i + 1 < argc) audio_out = argv[++i];
+        else if (!std::strcmp(argv[i], "--render-percent")) {
+            const char* v = i + 1 < argc ? argv[++i] : "";
+            const char* end = v + std::strlen(v);
+            const auto [stop, error] = std::from_chars(v, end, render_percent);
+            if (error != std::errc() || stop != end) {
+                std::fprintf(stderr, "--render-percent takes a number from 20 to 300, not '%s'\n", v);
+                return 2;
+            }
+            render_percent = std::clamp(render_percent, 20, 300);
+        }
+        else if (!std::strcmp(argv[i], "--relaunched")) relaunched = true;
         else if (argv[i][0] != '-') app::Get().game_path = argv[i];
     }
     if (renderer && std::strcmp(renderer, "null") && std::strcmp(renderer, "vulkan")) {
@@ -77,6 +87,7 @@ int main(int argc, char** argv) {
     LOGR("folders: data %s, settings %s%s", data.string().c_str(), linuxpaths::ConfigDir().string().c_str(),
          linuxpaths::Overridden() ? " (portable or launcher folder)" : "");
     app::Load();
+    if (render_percent) app::Get().render_percent = uint32_t(render_percent);  // the command line wins
     if (app::kGame.init) app::kGame.init();
     app::LogSystem();
 

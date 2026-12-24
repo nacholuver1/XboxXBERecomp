@@ -3912,6 +3912,7 @@ void VulkanBackend::ApplySettings() {
     bool remake = hooks_ && hooks_->Settings();
     if (std::fabs(want - scale_) <= 1e-4f && msaa == msaa_set_ && !remake) return;
     ReleaseTargets();
+    if (std::fabs(want - scale_) > 1e-4f) LOGR("vulkan: %ux%u window, render scale %.3f", bb_w_, bb_h_, want);
     scale_ = want;
     if (msaa != msaa_set_) msaa_ = Samples(msaa);
     msaa_set_ = msaa;

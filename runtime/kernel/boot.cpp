@@ -1,3 +1,17 @@
+#ifndef _WIN32
+#include <fcntl.h>
+#include <signal.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#else
+#include <linux/close_range.h>
+#include <sys/syscall.h>
+#endif
+
+#include <cerrno>
+#include <filesystem>
+#endif
 #include <algorithm>
 #include <cstring>
 #include <cwchar>
@@ -20,11 +34,6 @@
 #endif
 #include "xbe/xbe.h"
 #ifdef __APPLE__
-#include <fcntl.h>
-#include <unistd.h>
-
-#include <cerrno>
-
 #include "linux/paths_linux.h"
 #endif
 #ifndef _WIN32
@@ -224,40 +233,56 @@ const char* ImageExe(std::string xbe_path) {
 }
 
 #ifndef _WIN32
-// no handover and no relaunch into a second executable on Linux yet
+// no handover on Linux: the old window closes and the new one opens
 std::wstring HandoverEvent(unsigned long process) { return L"Handover-" + std::to_wstring(process); }
 
-#ifdef __APPLE__
-std::vector<std::string> g_arguments;
-
-// the game's own reboot (menus <-> levels): this process becomes a fresh run of the same program, which finds launch.bin
+// the process replaces itself, so whoever waits for it (a terminal, RecompLauncher) keeps waiting for the same one;
+// the environment, with the folders the first-start driver chose, goes along. Linux builds only the one image, so exe
+// is this program, whatever its file is called by now
 void Relaunch(const char* exe) {
-    LOGR("relaunch: into %s", exe);
     ::gpu::texturedumper::DrainPngWrites();
-    xnet::CloseSockets();
-    std::string self = linuxpaths::SelfExe().string();
-    std::vector<std::string> args = g_arguments;
-    if (args.empty()) args.push_back(self);
-    if (std::find(args.begin(), args.end(), "--relaunched") == args.end()) args.push_back("--relaunched");
+    // our own command line again
+#ifdef __APPLE__
+    std::vector<std::string> args(*_NSGetArgv(), *_NSGetArgv() + *_NSGetArgc());
+#else
+    std::ifstream cmdline("/proc/self/cmdline", std::ios::binary);  // its arguments ended by zero bytes
+    std::vector<std::string> args;
+    for (std::string a; std::getline(cmdline, a, '\0');) args.push_back(a);
+#endif
+    if (args.empty()) {
+        LOGE("relaunch: the command line could not be read");
+        logx::Flush();
+        std::_Exit(1);
+    }
+    // right after the program: at the end, an option left without its value would take the marker for it
+    if (args.size() < 2 || args[1] != "--relaunched") args.insert(args.begin() + 1, "--relaunched");
     std::vector<char*> argv;
     for (std::string& a : args) argv.push_back(a.data());
     argv.push_back(nullptr);
+    LOGR("relaunch: restarting into %s", exe);
     logx::Flush();
-    // descriptors the libraries left open (devices, the disc image) do not pile up over the reboots
-    for (int fd = 3; fd < 1024; fd++) fcntl(fd, F_SETFD, FD_CLOEXEC);
-    execv(self.c_str(), argv.data());
-    LOGE("relaunch: %s", std::strerror(errno));
+    std::fflush(stdout);
+    // the window, the GPU, sound, sockets and the game's files must not pile up in the new image: all close at exec
+#ifdef __APPLE__
+    for (int fd = 3; fd < std::min(getdtablesize(), 10240); fd++) fcntl(fd, F_SETFD, FD_CLOEXEC);
+#else
+    // UNSHARE: this thread gets its own descriptor table first, so what other threads open meanwhile is not carried.
+    // Needs Linux 5.11, older than any system this build runs on (glibc 2.35); without it the restart still happens
+    if (syscall(SYS_close_range, 3u, ~0u, CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0)
+        LOGE("relaunch: close_range failed (%s): open files are carried into the restart", std::strerror(errno));
+#endif
+    sigset_t none;
+    sigemptyset(&none);
+    pthread_sigmask(SIG_SETMASK, &none, nullptr);  // the mask outlives exec; this thread's may block the quit signals
+#ifdef __APPLE__
+    execv(linuxpaths::SelfExe().c_str(), argv.data());
+#else
+    execv("/proc/self/exe", argv.data());
+#endif
+    LOGE("relaunch: cannot restart: %s", std::strerror(errno));
     logx::Flush();
     std::_Exit(1);
 }
-#else
-void Relaunch(const char* exe) {
-    LOGE("relaunch into %s is not supported on Linux yet", exe);
-    ::gpu::texturedumper::DrainPngWrites();
-    logx::Flush();
-    std::_Exit(0);
-}
-#endif
 #else
 std::wstring HandoverEvent(unsigned long process) {
     return L"Local\\" + std::wstring(app::kGame.name) + L"Handover-" + std::to_wstring(process);

@@ -29,7 +29,9 @@ set(SDL_ASSERTIONS release CACHE STRING "" FORCE)
 FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL.git GIT_TAG release-3.4.16 GIT_SHALLOW TRUE)
 FetchContent_Declare(vulkan_headers GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git GIT_TAG v1.4.304
     GIT_SHALLOW TRUE)
-FetchContent_MakeAvailable(SDL3 vulkan_headers)
+# toml++, the version cmake/XbeRecomp.cmake pins: the runtime reads settings.toml with it, and the recompiler its configs
+FetchContent_Declare(tomlplusplus GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git GIT_TAG v3.4.0 GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(SDL3 vulkan_headers tomlplusplus)
 
 # The recompiler (tools/recomp), the same sources the Windows build compiles: opt in with -DXBE_BUILD_RECOMP=ON. Zydis and
 # toml++ are the versions cmake/XbeRecomp.cmake pins; -DFETCHCONTENT_SOURCE_DIR_ZYDIS=<dir> and
@@ -40,8 +42,7 @@ if(XBE_BUILD_RECOMP)
     set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(ZYDIS_BUILD_DOXYGEN OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(zydis GIT_REPOSITORY https://github.com/zyantific/zydis.git GIT_TAG v4.1.1 GIT_SHALLOW TRUE)
-    FetchContent_Declare(tomlplusplus GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git GIT_TAG v3.4.0 GIT_SHALLOW TRUE)
-    FetchContent_MakeAvailable(zydis tomlplusplus)
+    FetchContent_MakeAvailable(zydis)
     file(GLOB XBE_RECOMP_SOURCES CONFIGURE_DEPENDS ${XBE_SDK_DIR}/tools/recomp/*.cpp)
     add_executable(xbe_recomp ${XBE_RECOMP_SOURCES})
     target_include_directories(xbe_recomp PRIVATE ${XBE_SDK_DIR}/runtime ${XBE_SDK_DIR}/tools/recomp)
@@ -121,7 +122,7 @@ function(add_xbe_image_linux target xbe)
     endif()
     target_compile_options(${target}_host PRIVATE -fno-strict-aliasing
         -include ${XBE_SDK_DIR}/runtime/compat/linux_prelude.h)
-    target_link_libraries(${target}_host PRIVATE Vulkan::Headers SDL3::SDL3-static)
+    target_link_libraries(${target}_host PRIVATE Vulkan::Headers SDL3::SDL3-static tomlplusplus::tomlplusplus)
     add_executable(${target} ${XBE_HASH} $<TARGET_OBJECTS:${target}_host> $<TARGET_OBJECTS:${target}_gen>
         $<TARGET_OBJECTS:${target}_dxc>)
     target_link_libraries(${target} PRIVATE pthread dl Vulkan::Headers SDL3::SDL3-static)

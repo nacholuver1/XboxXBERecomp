@@ -3,10 +3,13 @@
 // (MIT) sdk/harness/app_headless.cpp.
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
 #include <thread>
+
+#include <toml++/toml.hpp>
 
 #include "app/app.h"
 #include "core/log.h"
@@ -25,7 +28,19 @@ Settings& Get() {
     static Settings s;
     return s;
 }
-void Load() {}
+// of settings.toml, Linux honours render_percent so far
+void Load() {
+    const std::filesystem::path file = linuxpaths::ConfigDir() / "settings.toml";
+    std::error_code ec;
+    if (!std::filesystem::exists(file, ec)) return;
+    try {
+        const toml::table t = toml::parse_file(file.string());
+        if (auto v = t["render_percent"].value<int64_t>())
+            Get().render_percent = uint32_t(std::clamp<int64_t>(*v, 20, 300));
+    } catch (const toml::parse_error& e) {
+        LOGE("settings: %s not read: %s", file.string().c_str(), std::string(e.description()).c_str());
+    }
+}
 void Save() {}
 void ResetToDefaults(const std::vector<std::string>&) {}
 void LogSettings() {}
@@ -35,7 +50,28 @@ Mode Output() { return Desktop(); }
 Mode CachedOutput() { return Desktop(); }
 std::vector<Monitor> Monitors() { return {{"headless", 1, Desktop(), true}}; }
 void* FindMonitor(const std::string&) { return nullptr; }
-float RenderScale(uint32_t) { return 1.0f; }
+// the height the picture has in the window (fitted at FrameAspect, as it is presented) times render_percent. A new size
+// counts once it has held still for half a second: a window being dragged must not remake every render target each frame
+float RenderScale(uint32_t guest_height) {
+    using clock = std::chrono::steady_clock;
+    static std::mutex lock;
+    static float seen = 0, used = 0;  // picture heights
+    static clock::time_point since;
+    uint32_t w = 0, h = 0;
+    linuxwin::ClientSize(w, h);
+    std::lock_guard<std::mutex> guard(lock);
+    if (w && h) {  // a window without a size keeps the last one
+        const float picture = std::min(float(h), float(w) / FrameAspect());
+        const auto now = clock::now();
+        if (picture != seen) {
+            seen = picture;
+            since = now;
+        }
+        if (used == 0 || now - since >= std::chrono::milliseconds(500)) used = seen;
+    }
+    if (!guest_height || used == 0) return 1.0f;
+    return std::max(used * (Get().render_percent / 100.0f) / guest_height, 0.1f);
+}
 bool Widescreen() { return true; }
 float PresentAspect() { return 16.0f / 9.0f; }
 float FrameAspect() { return 16.0f / 9.0f; }
