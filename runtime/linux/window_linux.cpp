@@ -43,7 +43,9 @@ bool Open(uint32_t width, uint32_t height, const char* title) {
         LOGE("window: SDL_Init failed: %s", SDL_GetError());
         return false;
     }
-    g_window = SDL_CreateWindow(title, int(width), int(height), SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+    // every pixel of a scaled display (Retina, Wayland), not a smaller picture the desktop enlarges
+    g_window = SDL_CreateWindow(title, int(width), int(height),
+                                SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!g_window) {
         LOGE("window: SDL_CreateWindow failed: %s", SDL_GetError());
         SDL_Quit();
