@@ -424,6 +424,14 @@ bool PlainBumpMap(const PixelKey& k, uint32_t n) {
     return t.kind == kTex2D && !t.shadow && (t.flags2 & kTexBumpBase) && !(t.flags & (kTexWide | kTexTarget | (15 * kTexSign))) && !(t.flags2 & kTexUpscale);
 }
 
+// a plain 2D read of stage i, its border colour added where the sampler has none of its own
+std::string Tap2D(const TexInfo& t, int i, const std::string& uv) {
+    if (!(t.flags2 & kTexBorder)) return F("tex%d.Sample(smp%d, %s)", i, i, uv.c_str());
+    auto on = [&](uint8_t flag) { return t.flags2 & flag ? "true" : "false"; };
+    return F("bordertap(tex%d, smp%d, %s, spread[%d], bool2(%s, %s), %s, %s, %s)", i, i, uv.c_str(), i,
+             on(kTexBorderU), on(kTexBorderV), on(kTexBorderMinPoint), on(kTexBorderMagPoint), on(kTexBorderMipLinear));
+}
+
 // texture shader stage i, per its mode
 std::string TexFetch(const PixelKey& k, int i) {
     uint32_t mode = (k.tex_modes >> (i * 5)) & 0x1F;
@@ -439,7 +447,7 @@ std::string TexFetch(const PixelKey& k, int i) {
     };
     auto tex2d = [&](const std::string& uv) {
         if (t.flags & kTexWide) return F("spreadtap(tex%d, smp%d, %s, spread[%d], %s, taprect[%d])", i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str(), i);
-        return F("tex%d.Sample(smp%d, %s)", i, i, uv.c_str());
+        return Tap2D(t, i, uv);
     };
     auto cube = [&](const std::string& dir) {
         std::string c = Hooks().Cube(t, i, dir);
@@ -584,6 +592,32 @@ void alphatest(float a) {
     int v = (int)round(a * 255), r = (int)misc.x;
     bool ok = f == 0 ? false : f == 1 ? v < r : f == 2 ? v == r : f == 3 ? v <= r : f == 4 ? v > r : f == 5 ? v != r : f == 6 ? v >= r : true;
     if (!ok) discard;
+}
+)";
+
+// kTexBorder: s blends transparent black in past the edges, so a tap lacks the border colour by the weight its filter
+// gave the texels out there
+const char* kPsBorder = R"(
+float borderinside(Texture2D t, float2 uv, float level, bool2 on, bool nearest) {
+    float w, h, n;
+    t.GetDimensions(uint(level), w, h, n);
+    float2 size = float2(w, h), p = uv * size;
+    float2 a = nearest ? float2(p >= 0 && p < size) : saturate(p + 0.5) * saturate(size - p + 0.5);
+    return (on.x ? a.x : 1) * (on.y ? a.y : 1);
+}
+float4 bordertap(Texture2D t, SamplerState s, float2 uv, float4 border, bool2 on, bool minpoint, bool magpoint,
+                 bool miplinear) {
+    float w, h, n;
+    t.GetDimensions(0, w, h, n);
+    float lod = clamp(t.CalculateLevelOfDetail(s, uv), 0, n - 1);
+    if (!miplinear) lod = round(lod);
+    bool nearest = minpoint;
+    if (minpoint != magpoint && t.CalculateLevelOfDetailUnclamped(s, uv) <= 0) nearest = magpoint;
+    float l0 = floor(lod), inside = borderinside(t, uv, l0, on, nearest);
+    if (lod > l0) inside = lerp(inside, borderinside(t, uv, min(l0 + 1, n - 1), on, nearest), lod - l0);
+    float4 c = t.Sample(s, uv) + border * (1 - inside);
+    c.a = min(c.a, 1);  // a format without alpha reads 1 out there already
+    return c;
 }
 )";
 
@@ -1103,6 +1137,7 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
 std::string PixelHlsl(const PixelKey& k) {
     std::string s = Common();
     s += PsHelpers();
+    if ((k.tex[0].flags2 | k.tex[1].flags2 | k.tex[2].flags2 | k.tex[3].flags2) & kTexBorder) s += kPsBorder;
     for (int i = 0; i < 4; i++) {
         const TexInfo& t = k.tex[i];
         const char* type = t.shadow ? "Texture2D<float>" : t.kind == kTex3D ? "Texture3D" : t.kind == kTexCube ? "TextureCube" : "Texture2D";
@@ -1174,7 +1209,7 @@ std::string PixelHlsl(const PixelKey& k) {
                 body += F("float4 t%d = spreadtap(tex%d, smp%d, %s, spread[%d], %s, taprect[%d]);\n", i, i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str(), i);
             else if (t.kind == kTex2D && (t.flags2 & kTexUpscale))
                 body += F("float4 t%d = upscale(tex%d, %s, texsize[%d].xy);\n", i, i, uv.c_str(), i);
-            else if (t.kind == kTex2D) body += F("float4 t%d = tex%d.Sample(smp%d, %s);\n", i, i, i, uv.c_str());
+            else if (t.kind == kTex2D) body += F("float4 t%d = %s;\n", i, Tap2D(t, i, uv).c_str());
             else if (t.kind == kTexCube && !(cube = Hooks().Cube(t, i, F("tc%d.xyz", i))).empty()) body += F("float4 t%d = %s;\n", i, cube.c_str());
             else if (t.kind) body += F("float4 t%d = tex%d.Sample(smp%d, tc%d.xyz);\n", i, i, i, i);
             else body += F("float4 t%d = float4(1,1,1,1);\n", i);

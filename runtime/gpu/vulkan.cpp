@@ -2888,6 +2888,8 @@ bool VulkanBackend::UploadConstants(const State& s, const DrawShaders& sh, const
     bool reads_target = stages.rt[0] || stages.rt[1] || stages.rt[2] || stages.rt[3];
     float rt_shift = reads_target ? RenderTargetShift(s, sh, TargetScale()) : 0.0f;
     FillTextureConstants(s, stages, rt_shift, c);
+    for (int i = 0; i < int(kStages); i++)
+        if (stages.info[i].flags2 & kTexBorder) Color(s.tss[size_t(i)][kTssBorderColor], c.spread[i]);
     if (sh.fixed_transform) {
         FillTransformConstants(s, size, c);
         FillLightConstants(s, sh.fk, c);
@@ -2903,13 +2905,40 @@ bool VulkanBackend::UploadConstants(const State& s, const DrawShaders& sh, const
     return true;
 }
 
-// the console's built in border colours where one matches, else one of its own while the device has room
-VkBorderColor BorderColor(const float c[4], bool custom) {
+bool BuiltInBorder(const float c[4], VkBorderColor& out) {
     bool black = c[0] == 0 && c[1] == 0 && c[2] == 0;
     bool white = c[0] == 1 && c[1] == 1 && c[2] == 1;
-    if (black && c[3] == 0) return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-    if (black && c[3] == 1) return VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
-    if (white && c[3] == 1) return VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+    if (black && c[3] == 0) out = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    else if (black && c[3] == 1) out = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+    else if (white && c[3] == 1) out = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+    else return false;
+    return true;
+}
+
+// without the custom border colour extension (MoltenVK: Metal has only the built in three) a plain 2D stage with any other
+// colour gets it from the pixel shader; shadow maps, cubes, volumes and wide taps still round theirs. Rounded, the grey
+// around Crimson Skies' ceiling fan light, which leaves the floor as it is, turned white and lit a square around the blades
+void MarkShaderBorders(const State& s, DrawTextures& stages) {
+    for (int i = 0; i < int(kStages); i++) {
+        TexInfo& info = stages.info[i];
+        const auto& t = s.tss[size_t(i)];
+        bool u = t[kTssAddressU] == kTaddressBorder, v = t[kTssAddressV] == kTaddressBorder;
+        if (!(u || v) || info.kind != kTex2D || info.shadow || (info.flags & kTexWide)) continue;
+        float c[4];
+        Color(t[kTssBorderColor], c);
+        VkBorderColor built_in;
+        if (BuiltInBorder(c, built_in)) continue;
+        info.flags2 |= uint8_t((u ? kTexBorderU : 0) | (v ? kTexBorderV : 0) |
+                               (t[kTssMinFilter] < kTexfLinear ? kTexBorderMinPoint : 0) |
+                               (t[kTssMagFilter] < kTexfLinear ? kTexBorderMagPoint : 0) |
+                               (t[kTssMipFilter] == kTexfLinear ? kTexBorderMipLinear : 0));
+    }
+}
+
+// the console's built in border colours where one matches, else one of its own while the device has room
+VkBorderColor BorderColor(const float c[4], bool custom) {
+    VkBorderColor built_in;
+    if (BuiltInBorder(c, built_in)) return built_in;
     if (custom) return VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
     if (c[3] < 0.5f) return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
     return c[0] + c[1] + c[2] < 1.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
@@ -2963,7 +2992,9 @@ SamplerDesc StageSampler(const State& s, int i, const DrawTextures& stages, bool
     sd.mag = lin(mag) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     sd.mip = mip == kTexfLinear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     // OFF is off; the setting applies only where the title filters across mip levels and the texture has them
-    bool forced = aniso && lin(min) && mip && stages.levels[i] > 1 && !stages.info[i].shadow;
+    // (not under a shader's border: bordertap() weighs a bilinear or trilinear tap, not a spread of them)
+    bool forced = aniso && lin(min) && mip && stages.levels[i] > 1 && !stages.info[i].shadow &&
+                  !(stages.info[i].flags2 & kTexBorder);
     uint32_t an = forced ? aniso : 1;
     sd.aniso = std::min<uint32_t>(an, 16);
     // Direct3D's anisotropic filter is linear at every step
@@ -2982,7 +3013,7 @@ SamplerDesc StageSampler(const State& s, int i, const DrawTextures& stages, bool
     sd.max_lod = mip ? VK_LOD_CLAMP_NONE : sd.min_lod;
     bool border = sd.u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || sd.v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
                   sd.w == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-    if (border) Color(t[kTssBorderColor], sd.border);
+    if (border && !(stages.info[i].flags2 & kTexBorder)) Color(t[kTssBorderColor], sd.border);
     if (stages.info[i].shadow) {
         // the console tests texel OP r, Vulkan tests r OP texel; both reversed (g_reversed_depth) keep the OP
         bool filtered = (lin(min) || lin(mag)) && depth_linear;
@@ -3139,6 +3170,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // stage textures, then the pixel shader made for them
     DrawTextures stages;
     if (!BindStageTexturesAndTargets(s, stages)) return skip("no target");
+    if (!custom_border_) MarkShaderBorders(s, stages);
     PixelKey pk = MakePixelKey(s, stages.info);
     pk.quad = sh.quad;
     sh.pkey = Hash(&pk, sizeof(pk));
