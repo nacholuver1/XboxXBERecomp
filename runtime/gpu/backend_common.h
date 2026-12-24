@@ -210,6 +210,7 @@ constexpr uint32_t kTexfAnisotropic = 3;
 // D3DTADDRESS values the samplers test
 constexpr uint32_t kTaddressWrap = 1;
 constexpr uint32_t kTaddressClamp = 3;
+constexpr uint32_t kTaddressBorder = 4;
 
 constexpr uint32_t kQuadVertices = 6;  // a quad drawn as two triangles
 constexpr uint32_t kQuadCorners = 4;

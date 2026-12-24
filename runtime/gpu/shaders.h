@@ -15,7 +15,7 @@ struct TexInfo {
     uint8_t rect = 0;    // linear texture, coordinates in texels
     uint8_t shadow = 0;  // depth texture: 1 D24, 2 D16
     uint8_t flags = 0;   // kTexWide, kTexTarget, kTexSign; bits 0 and 1 are a backend extension's
-    uint8_t flags2 = 0;  // kTexUpscale, kTexBumpBase (D3D12 only; a TexInfo is compared bytewise, keep it free of padding)
+    uint8_t flags2 = 0;  // kTexUpscale, kTexBumpBase (D3D12 only), kTexBorder* (Vulkan only; a TexInfo is compared bytewise, keep it free of padding)
 };
 enum : uint8_t {
     kTexWide = 4,    // an upscaled target shrunk by the pass: each tap averaged over console texels
@@ -26,6 +26,14 @@ enum : uint8_t {
 enum : uint8_t {
     kTexUpscale = 1,  // a large linear image magnified on screen (video frames, stills): upscale() instead of a tap
     kTexBumpBase = 2,  // the game's own 8 bit texels, bilinear min and mag, no bias: a bump env stage decodes du dv per texel (sbumpt)
+    // the device's samplers lack the stage's border colour (Metal has three): the sampler's is transparent black and
+    // bordertap() adds the colour, passed in DrawConstants::spread
+    kTexBorderU = 4,
+    kTexBorderV = 8,
+    kTexBorderMinPoint = 16,  // the stage's filters
+    kTexBorderMagPoint = 32,
+    kTexBorderMipLinear = 64,
+    kTexBorder = kTexBorderU | kTexBorderV,
 };
 
 struct PixelKey {
@@ -117,7 +125,7 @@ struct DrawConstants {
     float bumpl[4][4];  // scale offset
     float wvp[16];      // fixed function
     float ext[4];       // a backend extension's, declared by ShaderHooks::Constants
-    float spread[4][4]; // kTexWide: tap step in uv, taps per axis
+    float spread[4][4]; // kTexWide: tap step in uv, taps per axis; kTexBorder: the border colour
     // fixed function, lit in view space
     float wv[16];
     float wvn[16];       // normals: inverse transpose of wv
