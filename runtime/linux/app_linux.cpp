@@ -3,6 +3,7 @@
 // (MIT) sdk/harness/app_headless.cpp.
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
@@ -34,7 +35,29 @@ Mode Output() { return Desktop(); }
 Mode CachedOutput() { return Desktop(); }
 std::vector<Monitor> Monitors() { return {{"headless", 1, Desktop(), true}}; }
 void* FindMonitor(const std::string&) { return nullptr; }
-float RenderScale(uint32_t) { return 1.0f; }
+// the game drawn at the window's own height in pixels; XBE_RENDER_HEIGHT=n fixes the height instead. A new height counts
+// once it has held for a moment: each change drops every render target, too much for every step of a window drag.
+// Render thread only
+float RenderScale(uint32_t guest_height) {
+    static const uint32_t fixed = [] {
+        const char* e = std::getenv("XBE_RENDER_HEIGHT");
+        return e ? uint32_t(std::max(std::atoi(e), 0)) : 0u;
+    }();
+    uint32_t w = 0, h = fixed;
+    if (!h) {
+        using clock = std::chrono::steady_clock;
+        static uint32_t used = 0, seen = 0;
+        static clock::time_point since;
+        linuxwin::ClientSize(w, h);
+        if (h != seen) {
+            seen = h;
+            since = clock::now();
+        }
+        if (!used || clock::now() - since > std::chrono::milliseconds(250)) used = seen;
+        h = used;
+    }
+    return guest_height && h ? std::max(float(h) / float(guest_height), 1.0f) : 1.0f;
+}
 bool Widescreen() { return true; }
 float PresentAspect() { return 16.0f / 9.0f; }
 float FrameAspect() { return 16.0f / 9.0f; }
