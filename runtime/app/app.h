@@ -76,7 +76,7 @@ struct Settings {
     uint32_t language = 1;             // the console's language (XC_LANGUAGE): 1 English, 2 Japanese, 3 German,
                                        // 4 French, 5 Spanish, 6 Italian, 7 Korean, 8 Chinese (traditional)
     bool async_shaders = true;         // draws wait for new shaders off the render thread, settings file only
-    bool pause_on_focus_loss = true;   // the game and its sound stop while the window is in the background
+    bool pause_on_focus_loss = false;  // true: the game and its sound stop while the window is in the background
     uint32_t audio_output = 0;         // audio::kOutputAuto, Stereo, Surround or Mono
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
     std::string game_path;                 // the game: a disc image (.iso) or a folder with the xbe; empty: assets

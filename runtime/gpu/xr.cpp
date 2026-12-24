@@ -116,14 +116,24 @@ class Impl;
 std::mutex g_mu;  // guards g_active and g_exiting; held while StopForExit closes the session
 Impl* g_active = nullptr;
 bool g_exiting = false;
+int g_busy = 0;  // sessions being created or destroyed right now
+
+struct Busy {  // a lifecycle operation that StopForExit must not overtake
+    Busy() { std::lock_guard lock(g_mu); g_busy++; }
+    ~Busy() { std::lock_guard lock(g_mu); g_busy--; }
+};
 
 class Impl final : public Output {
 public:
     ~Impl() override {
+        // a cleanup that StopForExit gave up on still uses this object, and the process exits right after it: stay
+        if (abandoned_) Sleep(INFINITE);
+        Busy busy;  // StopForExit waits until this session is gone
         {
             std::lock_guard lock(g_mu);  // waits for a StopForExit that is using this object
             if (g_active == this) g_active = nullptr;
         }
+        if (abandoned_) Sleep(INFINITE);  // set by a StopForExit that held g_mu while this waited for it
         Shutdown();
     }
 
@@ -132,6 +142,7 @@ public:
     bool Acquire(Slot& slot) override {
         if (!Alive()) return false;
         std::lock_guard lock(mu_);
+        if (kept_) return false;  // the resources were given up (see Shutdown)
         // keep the newest picture and the newest finished one: the headset thread may need either
         int keep = -1;
         for (int i = 0; i < kSets; i++)
@@ -166,7 +177,7 @@ public:
         latest_ = slot.set;
     }
 
-    // the game is about to relaunch: end the session with a bound on the wait, then the process exits whatever happens
+    // the game is about to relaunch: end the session within a bound (the process exits right after, whatever happens)
     void CloseBounded() {
         quit_ = true;
         for (int i = 0; i < 300 && !loop_done_; i++) Sleep(10);
@@ -174,7 +185,27 @@ public:
             LOGW("xr: the headset thread did not stop in time");
             return;
         }
-        Shutdown();
+        std::atomic<bool>* done = new std::atomic<bool>(false);  // outlives this call if the cleanup hangs
+        std::thread cleanup([this, done] {
+            Shutdown();
+            *done = true;
+        });
+        for (int i = 0; i < 300 && !*done; i++) Sleep(10);
+        if (*done) {
+            cleanup.detach();  // not joined (teardown could block past the limit); done is left allocated for it
+            LOGR("xr: headset closed for a relaunch%s", kept_ ? " (its buffers were kept)" : "");
+        } else {
+            LOGW("xr: the headset's cleanup did not finish in time");
+            abandoned_ = true;  // the destructor must not run under the detached thread
+            cleanup.detach();
+        }
+    }
+
+    // a game-side failure while a set was handed out: the set is given back, the output is finished
+    void Abort(const Slot& slot) override {
+        std::lock_guard lock(mu_);
+        if (slot.set >= 0) sets_[slot.set].writing = false;
+        failed_ = true;
     }
 
     bool Alive() const override { return running_.load() && !failed_.load(); }
@@ -349,6 +380,9 @@ private:
     std::atomic<bool> quit_{false}, running_{false}, failed_{false}, loop_done_{false};
     std::mutex shutdown_mu_;
     bool down_ = false;
+    std::atomic<bool> abandoned_{false};  // a detached cleanup thread still uses this object
+    bool kept_ = false;       // under mu_: the mailbox was leaked on purpose, nothing is handed out any more
+    bool untracked_ = false;  // a copy was queued without a fence behind it: nothing may be destroyed
 };
 
 std::string Str(const char* s) { return s ? s : ""; }
@@ -444,8 +478,11 @@ bool Impl::Start(ID3D12Device* device, std::string& error) {
         error = "VR: Direct3D 12 objects for the headset could not be made";
         return false;
     }
-    list_->Close();
     xr_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (FAILED(list_->Close()) || !xr_event_) {
+        error = "VR: Direct3D 12 objects for the headset could not be made";
+        return false;
+    }
 
     XrGraphicsBindingD3D12KHR gb{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
     gb.device = dev_.Get();
@@ -492,6 +529,10 @@ bool Impl::Start(ID3D12Device* device, std::string& error) {
             }
 
     if (std::getenv("CS_XR_TEST") && !MakeGrid()) LOGW("xr: the test grid could not be made");  // test pictures only on request: they cost ~90 MiB
+    if (failed_) {  // an unproven grid upload: no headset thread is started
+        error = "VR: the graphics card did not confirm the test pictures";
+        return false;
+    }
     running_ = true;
     thread_ = std::thread([this] { Loop(); });
     return true;
@@ -499,7 +540,10 @@ bool Impl::Start(ID3D12Device* device, std::string& error) {
 
 bool Impl::MakeSwapchains(std::string& error) {
     uint32_t n = 0;
-    api_.EnumerateSwapchainFormats(session_, 0, &n, nullptr);
+    if (XR_FAILED(api_.EnumerateSwapchainFormats(session_, 0, &n, nullptr)) || n == 0) {
+        error = "VR: the headset's picture formats could not be read";
+        return false;
+    }
     std::vector<int64_t> formats(n);
     if (XR_FAILED(api_.EnumerateSwapchainFormats(session_, n, &n, formats.data()))) {
         error = "VR: the headset's picture formats could not be read";
@@ -574,8 +618,8 @@ void Impl::HandleEvents() {
                 if (XR_SUCCEEDED(api_.BeginSession(session_, &bi))) session_running_ = true;
                 else failed_ = true;
             } else if (s->state == XR_SESSION_STATE_STOPPING && session_running_) {
-                api_.EndSession(session_);
-                session_running_ = false;
+                if (XR_FAILED(api_.EndSession(session_))) failed_ = true;
+                else session_running_ = false;
             } else if (s->state == XR_SESSION_STATE_EXITING || s->state == XR_SESSION_STATE_LOSS_PENDING) {
                 failed_ = true;
             }
@@ -850,9 +894,18 @@ bool Impl::MakeGridOne(int variant) {
     if (FAILED(list_->Close())) return false;
     ID3D12CommandList* l[] = {list_.Get()};
     queue_->ExecuteCommandLists(1, l);
-    if (FAILED(queue_->Signal(xr_fence_.Get(), xr_value_ + 1))) return false;
+    if (FAILED(queue_->Signal(xr_fence_.Get(), xr_value_ + 1))) {
+        untracked_ = true;  // queued, with no way to know when it is done
+        failed_ = true;     // the allocator may not be reused
+        upload.Detach();    // nor the buffer freed
+        return false;
+    }
     xr_value_++;
-    return WaitXrFence(xr_value_);  // the upload buffer may go once the copy has run
+    if (WaitXrFence(xr_value_)) return true;  // the upload buffer may go once the copy has run
+    untracked_ = true;
+    failed_ = true;
+    upload.Detach();
+    return false;
 }
 
 // the test of the world layer: the grid in both eyes through the projection layer. Mode 3 is what the runtime asked for
@@ -898,6 +951,7 @@ bool Impl::GridFrame(const XrFrameState& fs, int mode) {
             LOGR("xr: view configuration: fovMutable %d", int(vp.fovMutable));
         for (int i = 0; i < 2; i++) grid_fov_[i] = views[i].fov;
         grid_native_ok_ = MakeGridOne(4) && MakeGridOne(5);
+        if (failed_) ok = false;  // an unproven upload: the allocator must not be reset
         for (int i = 0; i < 2; i++)
             LOGR("xr: eye %d fov left %.1f right %.1f up %.1f down %.1f degrees", i, views[i].fov.angleLeft * 57.29578f,
                  views[i].fov.angleRight * 57.29578f, views[i].fov.angleUp * 57.29578f, views[i].fov.angleDown * 57.29578f);
@@ -928,6 +982,7 @@ bool Impl::GridFrame(const XrFrameState& fs, int mode) {
             queue_->ExecuteCommandLists(1, l);
             ok = SUCCEEDED(queue_->Signal(xr_fence_.Get(), xr_value_ + 1));
             if (ok) xr_value_++;
+            else untracked_ = true;  // queued, with no way to know when it is done
         }
         for (int i = 0; i < 2 && ok; i++) ok = XR_SUCCEEDED(api_.ReleaseSwapchainImage(eyes_[i].chain, nullptr));
         if (!ok) failed_ = true;
@@ -1050,11 +1105,12 @@ bool Impl::Frame() {
             queue_->ExecuteCommandLists(1, l);
             ok = SUCCEEDED(queue_->Signal(xr_fence_.Get(), xr_value_ + 1));
             if (ok) xr_value_++;
+            else untracked_ = true;  // queued, with no way to know when it is done
         }
         {
             std::lock_guard lock(mu_);
             if (ok) sets_[set].last_read = xr_value_;  // the game waits for it: only once it is really queued
-            reading_ = -1;
+            if (!untracked_) reading_ = -1;            // an untracked read keeps its set to the end
         }
         bool released = ok;
         for (int i = 0; i < 2 && ok; i++) released = XR_SUCCEEDED(api_.ReleaseSwapchainImage(eyes_[i].chain, nullptr)) && released;
@@ -1069,7 +1125,7 @@ bool Impl::Frame() {
     }
     XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerProjectionView pv[2];
-    if (have_picture_ && fs.shouldRender && shown_.world) {
+    if (!failed_ && have_picture_ && fs.shouldRender && shown_.world) {
         // a world picture: drawn for the head's pose, which the headset corrects to the pose at display time. Each eye's
         // picture is shifted by the renderer's off-axis shear: the point at infinity lands at x' = x + move in clip units
         const float m = shown_.move;
@@ -1096,7 +1152,7 @@ bool Impl::Frame() {
         proj.viewCount = 2;
         proj.views = pv;
         layers[layer_count++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&proj);
-    } else if (have_picture_ && fs.shouldRender && placed_) {
+    } else if (!failed_ && have_picture_ && fs.shouldRender && placed_) {
         diag_flat_++;
         float w = float(std::max(app::Get().xr_screen_width, 50u)) / 100.0f;
         float h = w * float(EyeHeight()) / float(EyeWidth());
@@ -1127,6 +1183,7 @@ void Impl::Loop() {
     auto exit_asked = std::chrono::steady_clock::time_point{};
     while (!failed_) {
         HandleEvents();
+        if (failed_) break;
         if (quit_) {  // leave the session the way the runtime expects: exit requested, STOPPING, ended
             if (!session_running_) break;
             auto now = std::chrono::steady_clock::now();
@@ -1192,19 +1249,26 @@ void Impl::Shutdown() {
     if (thread_.joinable()) thread_.join();
     // the headset thread is gone: what its queue ran is done once its fence is. Without that proof the swapchains,
     // session and textures stay (a leak is better than a queued copy into destroyed buffers)
-    bool idle = !xr_fence_ || xr_value_ == 0 || WaitXrFence(xr_value_);
+    bool idle = !untracked_ && (!xr_fence_ || xr_value_ == 0 || WaitXrFence(xr_value_));
     if (!idle) {
-        LOGW("xr: the headset's last copy did not finish, its buffers are kept");
+        LOGW("xr: the headset's last copy cannot be proven done, its buffers are kept");
+        std::lock_guard lock(mu_);
+        kept_ = true;
+        for (Set& st : sets_)
+            for (auto& e : st.eye) e.Detach();  // a reference that is never released: the textures live on
+        for (auto& g : grid_) g.Detach();
+        alloc_.Detach();
+        list_.Detach();
+        queue_.Detach();
+        xr_fence_.Detach();
         return;
     }
-    if (api_.DestroyInstance && api_.DestroySession && api_.DestroySpace && api_.DestroySwapchain) {
-        for (Eye& e : eyes_)
-            if (e.chain) api_.DestroySwapchain(e.chain);
-        if (view_) api_.DestroySpace(view_);
-        if (local_) api_.DestroySpace(local_);
-        if (session_) api_.DestroySession(session_);
-        if (instance_) api_.DestroyInstance(instance_);
-    }
+    for (Eye& e : eyes_)
+        if (e.chain && api_.DestroySwapchain) api_.DestroySwapchain(e.chain);
+    if (view_ && api_.DestroySpace) api_.DestroySpace(view_);
+    if (local_ && api_.DestroySpace) api_.DestroySpace(local_);
+    if (session_ && api_.DestroySession) api_.DestroySession(session_);
+    if (instance_ && api_.DestroyInstance) api_.DestroyInstance(instance_);
     if (xr_event_) CloseHandle(xr_event_);
     // the loader stays loaded: the runtime's own threads may outlive the instance
 }
@@ -1212,6 +1276,7 @@ void Impl::Shutdown() {
 }  // namespace
 
 std::unique_ptr<Output> Create(ID3D12Device* device, std::string& error) {
+    Busy busy;  // StopForExit waits for a session that is being made
     {
         std::lock_guard lock(g_mu);
         if (g_exiting) {
@@ -1241,12 +1306,18 @@ void NoteFramePresented(uint64_t n) {
 }
 
 void StopForExit() {
-    std::lock_guard lock(g_mu);
-    g_exiting = true;  // no session is opened after this
-    if (g_active) {
-        LOGR("xr: headset closed for a relaunch");
-        g_active->CloseBounded();
+    {
+        std::lock_guard lock(g_mu);
+        g_exiting = true;  // no session is opened after this
     }
+    std::unique_lock lock(g_mu);
+    for (int i = 0; i < 300 && g_busy; i++) {  // one that is being made or destroyed finishes first
+        lock.unlock();
+        Sleep(10);
+        lock.lock();
+    }
+    if (g_busy) LOGW("xr: a headset session was still being made or closed after 3 s");
+    if (g_active) g_active->CloseBounded();  // still locked: no destructor can start in between
 }
 
 }  // namespace xr

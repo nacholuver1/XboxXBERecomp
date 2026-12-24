@@ -3978,7 +3978,10 @@ bool D3D12Backend::WeaveEyes(int left, int right, D3D12_CPU_DESCRIPTOR_HANDLE bb
 void D3D12Backend::PublishToHeadset(int left, int right) {
     xr::Output::Slot slot;
     if (!xr_->Acquire(slot)) return;
-    queue_->Wait(slot.wait_fence, slot.wait_value);  // the headset thread's last read of this set is done
+    if (FAILED(queue_->Wait(slot.wait_fence, slot.wait_value))) {  // the headset thread's last read of this set is done
+        xr_->Abort(slot);
+        return;
+    }
     int eye_of[2] = {left, right};
     if (stereo::g_xr_shift.load() == 2) eye_of[1] = eye_of[0];  // a test: the same picture in both eyes
     for (int i = 0; i < 2; i++) {
