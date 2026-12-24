@@ -62,9 +62,7 @@ int main(int argc, char** argv) {
     int render_percent = 0;  // 0: as settings.toml says
     bool relaunched = false;  // kernel::Relaunch started this image again: the session and its log carry on
     const char* renderer = std::getenv("XBE_RENDERER");
-#ifdef __APPLE__
-    if (!renderer) renderer = "vulkan";  // started by itself, without the Linux first-start driver that asks for it
-#endif
+    if (!renderer) renderer = "vulkan";  // --renderer null: a headless run
     const char* audio_out = nullptr;
     for (int i = 1; i < argc; i++) {
         if (!std::strcmp(argv[i], "--seconds") && i + 1 < argc && std::isdigit(uint8_t(argv[i + 1][0])))
@@ -85,7 +83,7 @@ int main(int argc, char** argv) {
         else if (argv[i][0] != '-') app::Get().game_path = argv[i];
         else if (!SetOption(argv[i])) return UnknownOption(argv[i]);
     }
-    if (renderer && std::strcmp(renderer, "null") && std::strcmp(renderer, "vulkan")) {
+    if (std::strcmp(renderer, "null") && std::strcmp(renderer, "vulkan")) {
         std::fprintf(stderr, "--renderer takes null or vulkan, not '%s'\n", renderer);
         return 2;
     }
@@ -93,7 +91,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--audio takes null or sdl, not '%s'\n", audio_out);
         return 2;
     }
-    linuxwin::g_use_vulkan = renderer && !std::strcmp(renderer, "vulkan");
+    linuxwin::g_use_vulkan = !std::strcmp(renderer, "vulkan");
     // the sound follows the renderer unless --audio says: a window plays sound, a headless run drops it
     const bool sdl_audio = audio_out ? !std::strcmp(audio_out, "sdl") : linuxwin::g_use_vulkan.load();
     linuxaudio::g_output = sdl_audio ? linuxaudio::Output::Sdl : linuxaudio::Output::Null;
@@ -125,7 +123,7 @@ int main(int argc, char** argv) {
 
     // the window comes before the guest boots: the renderer makes its surface when the title creates its device
     if (linuxwin::g_use_vulkan && !linuxwin::Open(1280, 720, "Crimson Skies")) {
-        LOGE("The window could not be opened");
+        LOGE("The window could not be opened (--renderer null runs without one)");
         logx::Flush();
         return 1;
     }
