@@ -2928,9 +2928,13 @@ void MarkShaderBorders(const State& s, DrawTextures& stages) {
         Color(t[kTssBorderColor], c);
         VkBorderColor built_in;
         if (BuiltInBorder(c, built_in)) continue;
-        info.flags2 |= uint8_t((u ? kTexBorderU : 0) | (v ? kTexBorderV : 0) |
-                               (t[kTssMinFilter] < kTexfLinear ? kTexBorderMinPoint : 0) |
-                               (t[kTssMagFilter] < kTexfLinear ? kTexBorderMagPoint : 0) |
+        // the sampler picks its filter after the LOD clamp (StageSampler): from a base level above 0 it always takes min, held
+        // at level 0 without mips always mag
+        bool min_point = t[kTssMinFilter] < kTexfLinear, mag_point = t[kTssMagFilter] < kTexfLinear;
+        if (t[kTssMaxMipLevel]) mag_point = min_point;
+        else if (!t[kTssMipFilter]) min_point = mag_point;
+        info.flags2 |= uint8_t((u ? kTexBorderU : 0) | (v ? kTexBorderV : 0) | (min_point ? kTexBorderMinPoint : 0) |
+                               (mag_point ? kTexBorderMagPoint : 0) |
                                (t[kTssMipFilter] == kTexfLinear ? kTexBorderMipLinear : 0));
     }
 }

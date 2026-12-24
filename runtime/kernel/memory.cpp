@@ -168,6 +168,16 @@ bool Commit(uint32_t va, uint32_t size) {
         LOGE("memory: commit %08X+%X failed", first, uint32_t(end - first));
         return false;
     }
+#ifndef _WIN32
+    // a host page that a committed guest page held open may have taken stray writes in its other guest pages: those are
+    // zeroed, as a commit promises. The rest of the range was PROT_NONE and still is zero, so it is not touched
+    for (uint64_t host = host_first; g_host_page > kPage && host < host_end; host += g_host_page) {
+        const uint8_t* c = &g_committed[size_t(host >> 12)];
+        if (std::none_of(c, c + g_host_page / kPage, [](uint8_t on) { return on != 0; })) continue;
+        for (uint64_t p = std::max<uint64_t>(host, first); p < std::min(host + g_host_page, end); p += kPage)
+            if (!g_committed[size_t(p >> 12)]) std::memset(g_base + p, 0, kPage);
+    }
+#endif
     for (uint64_t p = first; p < end; p += kPage) g_committed[size_t(p >> 12)] = 1;
     return true;
 }
