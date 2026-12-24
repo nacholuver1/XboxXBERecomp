@@ -256,6 +256,13 @@ void Relaunch(const char* exe) {
     }
     // right after the program: at the end, an option left without its value would take the marker for it
     if (args.size() < 2 || args[1] != "--relaunched") args.insert(args.begin() + 1, "--relaunched");
+    // the game's on/off options as they are now: a key may have changed one since the start
+    for (const app::Option& o : app::kGame.options) {
+        if (!o.flag) continue;
+        const std::string name = std::string("--") + o.key;
+        std::erase_if(args, [&](const std::string& a) { return a == name || a.starts_with(name + "="); });
+        args.insert(args.begin() + 2, name + (*o.flag ? "=1" : "=0"));
+    }
     std::vector<char*> argv;
     for (std::string& a : args) argv.push_back(a.data());
     argv.push_back(nullptr);

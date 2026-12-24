@@ -28,7 +28,7 @@ Settings& Get() {
     static Settings s;
     return s;
 }
-// of settings.toml, Linux honours render_percent so far
+// of settings.toml, Linux honours render_percent and the game's on/off options so far
 void Load() {
     const std::filesystem::path file = linuxpaths::ConfigDir() / "settings.toml";
     std::error_code ec;
@@ -37,6 +37,8 @@ void Load() {
         const toml::table t = toml::parse_file(file.string());
         if (auto v = t["render_percent"].value<int64_t>())
             Get().render_percent = uint32_t(std::clamp<int64_t>(*v, 20, 300));
+        for (const Option& o : kGame.options)
+            if (o.flag) *o.flag = t[o.key].value_or(*o.flag);
     } catch (const toml::parse_error& e) {
         LOGE("settings: %s not read: %s", file.string().c_str(), std::string(e.description()).c_str());
     }

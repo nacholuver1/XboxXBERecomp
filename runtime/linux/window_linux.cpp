@@ -4,6 +4,8 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
+#include "app/game_info.h"
+#include "compat/windows.h"
 #include "core/log.h"
 #include "linux/paths_linux.h"
 
@@ -78,6 +80,13 @@ void Pump(uint32_t timeout_ms) {
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             case SDL_EVENT_WINDOW_RESIZED:
                 StoreSize();
+                break;
+            case SDL_EVENT_KEY_DOWN:  // the function keys, as the window message GameInfo::message takes on Windows
+                if (app::kGame.message && !e.key.repeat && e.key.scancode >= SDL_SCANCODE_F1 &&
+                    e.key.scancode <= SDL_SCANCODE_F12) {
+                    intptr_t result = 0;
+                    app::kGame.message(g_window, WM_KEYDOWN, VK_F1 + (e.key.scancode - SDL_SCANCODE_F1), 0, &result);
+                }
                 break;
             default: break;
         }

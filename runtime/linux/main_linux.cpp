@@ -1,19 +1,23 @@
-// Linux: the entry point. <exe> <game path> [--seconds N] [--renderer null|vulkan] [--audio null|sdl] [--render-percent N]: finds the game (a disc image or a
-// folder), boots the guest and keeps the main thread for the window's events (Vulkan) or just the clock (null).
+// Linux: the entry point. <exe> <game path> [--seconds N] [--renderer null|vulkan] [--audio null|sdl] [--render-percent N]
+// [--<option>[=0|1]]: finds the game (a disc image or a folder), boots the guest and keeps the main thread for the
+// window's events (Vulkan) or just the clock (null).
 // A SIGINT, SIGTERM or a closed window ends the run through the same clean exit as --seconds.
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <thread>
 
 #include "app/app.h"
+#include "app/game_info.h"
 #include "core/input.h"
 #include "core/log.h"
 #include "image_symbols.h"
@@ -27,6 +31,30 @@ namespace {
 std::atomic<bool> g_signal{false};
 static_assert(std::atomic<bool>::is_always_lock_free, "signal flag must be lock-free");
 void OnSignal(int) { g_signal.store(true); }
+
+// --<key>, --<key>=1 or --<key>=0 for the game's on/off options (GameInfo::options)
+bool SetOption(const char* arg) {
+    if (std::strncmp(arg, "--", 2)) return false;
+    for (const app::Option& o : app::kGame.options) {
+        const size_t n = std::strlen(o.key);
+        if (!o.flag || std::strncmp(arg + 2, o.key, n)) continue;
+        const char* rest = arg + 2 + n;
+        if (!*rest || !std::strcmp(rest, "=1")) *o.flag = true;
+        else if (!std::strcmp(rest, "=0")) *o.flag = false;
+        else continue;
+        return true;
+    }
+    return false;
+}
+
+int UnknownOption(const char* arg) {
+    std::fprintf(stderr, "unknown option or missing value: %s\noptions: --seconds N, --renderer null|vulkan, "
+                         "--audio null|sdl, --render-percent N", arg);
+    for (const app::Option& o : app::kGame.options)
+        if (o.flag) std::fprintf(stderr, ", --%s[=0|1]", o.key);
+    std::fprintf(stderr, "\n");
+    return 2;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -39,7 +67,8 @@ int main(int argc, char** argv) {
 #endif
     const char* audio_out = nullptr;
     for (int i = 1; i < argc; i++) {
-        if (!std::strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = std::atoi(argv[++i]);
+        if (!std::strcmp(argv[i], "--seconds") && i + 1 < argc && std::isdigit(uint8_t(argv[i + 1][0])))
+            seconds = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--renderer") && i + 1 < argc) renderer = argv[++i];
         else if (!std::strcmp(argv[i], "--audio") && i + 1 < argc) audio_out = argv[++i];
         else if (!std::strcmp(argv[i], "--render-percent")) {
@@ -54,6 +83,7 @@ int main(int argc, char** argv) {
         }
         else if (!std::strcmp(argv[i], "--relaunched")) relaunched = true;
         else if (argv[i][0] != '-') app::Get().game_path = argv[i];
+        else if (!SetOption(argv[i])) return UnknownOption(argv[i]);
     }
     if (renderer && std::strcmp(renderer, "null") && std::strcmp(renderer, "vulkan")) {
         std::fprintf(stderr, "--renderer takes null or vulkan, not '%s'\n", renderer);
@@ -87,7 +117,9 @@ int main(int argc, char** argv) {
     LOGR("folders: data %s, settings %s%s", data.string().c_str(), linuxpaths::ConfigDir().string().c_str(),
          linuxpaths::Overridden() ? " (portable or launcher folder)" : "");
     app::Load();
-    if (render_percent) app::Get().render_percent = uint32_t(render_percent);  // the command line wins
+    // the command line wins
+    if (render_percent) app::Get().render_percent = uint32_t(render_percent);
+    for (int i = 1; i < argc; i++) SetOption(argv[i]);
     if (app::kGame.init) app::kGame.init();
     app::LogSystem();
 
