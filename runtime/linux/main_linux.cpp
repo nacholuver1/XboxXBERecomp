@@ -32,6 +32,7 @@ void OnSignal(int) { g_signal.store(true); }
 int main(int argc, char** argv) {
     int seconds = 0;
     int render_percent = 0;  // 0: as settings.toml says
+    bool relaunched = false;  // kernel::Relaunch started this image again: the session and its log carry on
     const char* renderer = std::getenv("XBE_RENDERER");
     const char* audio_out = nullptr;
     for (int i = 1; i < argc; i++) {
@@ -48,6 +49,7 @@ int main(int argc, char** argv) {
             }
             render_percent = std::clamp(render_percent, 20, 300);
         }
+        else if (!std::strcmp(argv[i], "--relaunched")) relaunched = true;
         else if (argv[i][0] != '-') app::Get().game_path = argv[i];
     }
     if (renderer && std::strcmp(renderer, "null") && std::strcmp(renderer, "vulkan")) {
@@ -70,7 +72,7 @@ int main(int argc, char** argv) {
     // settings, logs and saves: the XDG folders, or beside the exe (portable.txt) or RECOMPLAUNCHER_DATA (linux/paths_linux.h)
     const std::filesystem::path data = linuxpaths::DataDir();
     const std::string log_dir = (data / "logs").string();
-    logx::Init(log_dir, log, false);
+    logx::Init(log_dir, log, relaunched);
     linuxcrash::Install(log_dir.c_str());
     if (std::string n = linuxpaths::FallbackNote(); !n.empty()) LOGR("note: %s", n.c_str());
     LOGR("folders: data %s, settings %s%s", data.string().c_str(), linuxpaths::ConfigDir().string().c_str(),
