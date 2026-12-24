@@ -14,13 +14,12 @@ namespace linuxwin {
 
 namespace {
 SDL_Window* g_window = nullptr;
-std::atomic<uint32_t> g_w{0}, g_h{0};
+std::atomic<uint64_t> g_size{0};  // width << 32 | height, read as one
 
 void StoreSize() {
     int w = 0, h = 0;
     if (g_window && SDL_GetWindowSizeInPixels(g_window, &w, &h)) {
-        g_w = uint32_t(w);
-        g_h = uint32_t(h);
+        g_size = uint64_t(uint32_t(w)) << 32 | uint32_t(h);
     }
 }
 }  // namespace
@@ -41,7 +40,7 @@ bool Open(uint32_t width, uint32_t height, const char* title) {
     }
     StoreSize();
     LOGR("window: SDL %d.%d.%d, video driver %s, %ux%u pixels", SDL_MAJOR_VERSION, SDL_MINOR_VERSION, SDL_MICRO_VERSION,
-         SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?", g_w.load(), g_h.load());
+         SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?", uint32_t(g_size >> 32), uint32_t(g_size));
     return true;
 }
 
@@ -75,8 +74,9 @@ void Pump(uint32_t timeout_ms) {
 }
 
 void ClientSize(uint32_t& width, uint32_t& height) {
-    width = g_w;
-    height = g_h;
+    const uint64_t size = g_size;
+    width = uint32_t(size >> 32);
+    height = uint32_t(size);
 }
 
 std::vector<const char*> InstanceExtensions() {
