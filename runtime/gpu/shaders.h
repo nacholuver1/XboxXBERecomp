@@ -30,7 +30,7 @@ enum : uint8_t {
     // bordertap() adds the colour, passed in DrawConstants::spread
     kTexBorderU = 4,
     kTexBorderV = 8,
-    kTexBorderMinPoint = 16,  // the stage's filters
+    kTexBorderMinPoint = 16,  // the filters the stage's sampler uses
     kTexBorderMagPoint = 32,
     kTexBorderMipLinear = 64,
     kTexBorder = kTexBorderU | kTexBorderV,

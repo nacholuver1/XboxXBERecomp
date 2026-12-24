@@ -484,9 +484,13 @@ std::string TexFetch(const PixelKey& k, int i) {
             return s;
         case 6:
         case 7:  // bump env map: signed du dv through the 2x2 matrix, 7 scales by luminance
-            if (((k.tex_modes >> (in * 5)) & 0x1F) == 1 && PlainBumpMap(k, in))
-                s = F("float2 duv%d = sbumpt(tex%u, smp%u, %s);\n", i, in, in, TexUv(k.tex[in], int(in), F("tc%u.xy / tc%u.w", in, in)).c_str());
-            else
+            if (((k.tex_modes >> (in * 5)) & 0x1F) == 1 && PlainBumpMap(k, in)) {
+                const std::string uv = TexUv(k.tex[in], int(in), F("tc%u.xy / tc%u.w", in, in));
+                s = F("float2 duv%d = sbumpt(tex%u, smp%u, %s);\n", i, in, in, uv.c_str());
+                if (uint8_t on = k.tex[in].flags2 & kTexBorder)
+                    s += F("duv%d += sbumptborder(tex%u, smp%u, %s, spread[%u], bool2(%s, %s));\n", i, in, in, uv.c_str(), in,
+                           on & kTexBorderU ? "true" : "false", on & kTexBorderV ? "true" : "false");
+            } else
                 s = F("float2 duv%d = sbyte(t%u.bgr, 0, 256, 127).xy;\n", i, in);
             s += put(sample2(F("%s.xy + float2(dot(bumpmat[%d].xz, duv%d), dot(bumpmat[%d].yw, duv%d))", q, i, i, i, i)));
             if (mode == 7) s += F("t%d *= bumplum[%d].x * t%u.r + bumplum[%d].y;\n", i, i, in, i);
@@ -618,6 +622,15 @@ float4 bordertap(Texture2D t, SamplerState s, float2 uv, float4 border, bool2 on
     float4 c = t.Sample(s, uv) + border * (1 - inside);
     c.a = min(c.a, 1);  // a format without alpha reads 1 out there already
     return c;
+}
+// what sbumpt() lacks: the border's du dv, by the weight its blend gave the texels out there (black, so du dv 0)
+float2 sbumptborder(Texture2D t, SamplerState s, float2 uv, float4 border, bool2 on) {
+    float w, h, n;
+    t.GetDimensions(0, w, h, n);
+    float lod = clamp(t.CalculateLevelOfDetail(s, uv), 0, n - 1), l0 = floor(lod);
+    float inside = borderinside(t, uv, l0, on, false);
+    if (lod > l0) inside = lerp(inside, borderinside(t, uv, min(l0 + 1, n - 1), on, false), lod - l0);
+    return signedbytes(border).zy * (1 - inside);
 }
 )";
 
