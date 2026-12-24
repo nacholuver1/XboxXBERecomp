@@ -1065,11 +1065,6 @@ int main(int argc, char** argv) {
     if (!DxcFromEnvironment()) setenv("XBE_DXC_DIR", (DxcRoot() / "lib").c_str(), 1);  // a folder the player named is kept; empty is not one
     std::vector<std::string> args = {exe.string(), game};
     args.insert(args.end(), pass.begin(), pass.end());
-    // the game program's own default is a headless run (renderer null); a player wants the window
-    bool has_renderer = std::getenv("XBE_RENDERER") != nullptr;
-    for (auto& a : pass)
-        if (a == "--renderer") has_renderer = true;
-    if (!has_renderer) args.insert(args.end(), {"--renderer", "vulkan"});
     std::vector<char*> av;
     for (auto& a : args) av.push_back(const_cast<char*>(a.c_str()));
     av.push_back(nullptr);
