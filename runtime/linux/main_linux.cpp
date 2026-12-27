@@ -129,6 +129,7 @@ int main(int argc, char** argv) {
     }
     app::GameFiles game;
     if (!app::FindGame(game)) return 1;
+    if (app::kGame.program) app::kGame.program(game.xbe);
     if (!app::PrepareGameCode(game)) return 1;
     input::Init();
     if (sdl_audio) linuxaudio::InitSdl();  // on this (the main) thread, before the guest asks for a sound device

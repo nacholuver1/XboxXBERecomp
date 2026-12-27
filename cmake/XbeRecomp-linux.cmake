@@ -120,8 +120,9 @@ function(add_xbe_image_linux target xbe)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
         target_include_directories(${target}_host PRIVATE ${XBE_SDK_DIR}/runtime/compat/neon)
     endif()
+    # the prelude is C++: a game's C sources (a library of its own) go without it
     target_compile_options(${target}_host PRIVATE -fno-strict-aliasing
-        -include ${XBE_SDK_DIR}/runtime/compat/linux_prelude.h)
+        "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${XBE_SDK_DIR}/runtime/compat/linux_prelude.h>")
     target_link_libraries(${target}_host PRIVATE Vulkan::Headers SDL3::SDL3-static tomlplusplus::tomlplusplus)
     add_executable(${target} ${XBE_HASH} $<TARGET_OBJECTS:${target}_host> $<TARGET_OBJECTS:${target}_gen>
         $<TARGET_OBJECTS:${target}_dxc>)
