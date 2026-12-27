@@ -18,6 +18,7 @@ struct Hook {
     uint32_t at = 0;
     std::string call;
     bool after = false;
+    bool optional = false;  // skipped where the image has no such instruction
     Exit on_true, on_false;
     bool Returns() const { return on_true.set || on_false.set; }
 };

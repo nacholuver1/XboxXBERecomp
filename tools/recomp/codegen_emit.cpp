@@ -217,7 +217,7 @@ bool CodeGen::CheckHooks(const std::vector<uint32_t>& funcs) const {
     }
     std::map<std::string, bool> kind;
     for (auto& [va, h] : an_.cfg.hooks) {
-        if (!placed.count(va)) fail(h, 0, "not an instruction in a recompiled function");
+        if (!placed.count(va) && !h.optional) fail(h, 0, "not an instruction in a recompiled function");
         bool ident = !h.call.empty() && !std::isdigit((unsigned char)h.call[0]);
         for (char c : h.call) ident &= std::isalnum((unsigned char)c) || c == '_';
         if (!ident) fail(h, 0, "call is not an identifier");

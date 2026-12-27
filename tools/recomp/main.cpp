@@ -43,8 +43,9 @@ static bool ParseExit(const toml::node* n, Hook::Exit& e) {
 // Keys beyond [xbe], [functions], [symbols], [data] and [layout]:
 //   [xbe] data_ranges = [[lo, hi], ...]  bytes in code sections that are never code, hi exclusive
 //   [xbe] trace = [address, ...]  log each call of these functions (caller, arguments) and its eax
-//   [[hook]] at, call, after, on_true, on_false  call a host function before or after a guest instruction;
-//     on_true/on_false make it return bool and name "ret" or an instruction of the same function to jump to
+//   [[hook]] at, call, after, on_true, on_false, optional  call a host function before or after a guest instruction;
+//     on_true/on_false make it return bool and name "ret" or an instruction of the same function to jump to;
+//     optional = true skips it where the image has no such instruction, for a config that serves two builds of an xbe
 //   [[function]] at, end  an entry decoded no further than end (exclusive); it also stops other walks
 //   [[switch]] at, targets  the targets of an indirect jmp, replacing table detection
 //   [xbe] xdk = build  includes <--xdk folder>/<build>/layout.toml
@@ -152,6 +153,7 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
             k.at = uint32_t(*at);
             k.call = *call;
             k.after = (*h)["after"].value_or(false);
+            k.optional = (*h)["optional"].value_or(false);
             cfg.hooks.emplace(k.at, k);
         }
     if (auto a = t["function"].as_array())

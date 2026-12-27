@@ -67,6 +67,7 @@ struct Pack {
     fs::path pack_dir;
     fs::path dump_dir;
     std::unordered_map<uint64_t, fs::path> files;  // by the key in their names; written by Update alone
+    std::vector<fs::path> own;                     // the title's folders
     HANDLE watch = INVALID_HANDLE_VALUE;           // changes under pack_dir
     uint32_t watch_tries = 0;
     std::optional<Clock::time_point> changed;      // the last change seen, not listed yet
@@ -197,6 +198,7 @@ void ListPack(const fs::path& dir) {
         fs::path ai = dir.parent_path() / "ai";
         LOGR("texture pack: %zu AI images in %s", ListImages(ai), Utf8(ai).c_str());
     }
+    for (const fs::path& own : g.own) LOGR("texture pack: %zu of the title's images in %s", ListImages(own), Utf8(own).c_str());
 }
 
 // DDS files
@@ -567,6 +569,8 @@ bool Update() {
     if (changed || reloaded) g.generation++;
     return reloaded;
 }
+
+void AddFolder(const fs::path& dir) { g.own.push_back(dir); }
 
 uint32_t Generation() { return g.generation; }
 

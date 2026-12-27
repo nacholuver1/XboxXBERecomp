@@ -38,6 +38,7 @@ Microsoft::WRL::ComPtr<ID3DBlob> CompileSpirv(const std::string& src, const std:
 namespace texturedumper {
 
 bool Update() { return false; }
+void AddFolder(const std::filesystem::path&) {}
 uint32_t Generation() { return 1; }
 bool Replacing() { return false; }
 uint64_t Key(const TextureDesc&, const FormatInfo&, const uint8_t*, const uint32_t*) { return 0; }
