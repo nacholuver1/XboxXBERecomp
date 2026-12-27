@@ -106,6 +106,7 @@ std::wstring g_failure;  // the step that failed, written by the build thread be
 HWND g_window = nullptr;
 bool g_start = false;  // the player picked Start once the game was ready
 bool g_delete_compiler = false;  // ticked on the ready page
+bool g_keep_compiler = false;    // another executable still has its code to build, so the box is not there
 uint64_t g_compiler_bytes = 0;
 constexpr UINT kBuildDone = WM_APP + 1;
 
@@ -212,6 +213,12 @@ bool ReadXbe(const GameFiles& game, const char* name, std::vector<uint8_t>& out)
 std::vector<Target> StaleTargets(const GameFiles& game, std::vector<Image>& images) {
     std::vector<Target> stale;
     for (Image& image : images) {
+        // GameInfo::program may have changed this executable's xbe. What it makes of the others is only known when they run,
+        // and they are built then
+        if (kGame.program && image.xbe != IMAGE_XBE) {
+            g_keep_compiler = true;
+            continue;
+        }
         Target target{&image};
         if (!ReadXbe(game, image.xbe.c_str(), target.xbe)) {
             LOGR("Game code: no %s in the game files, %ls is not built", image.xbe.c_str(), image.exe.c_str());
@@ -571,6 +578,7 @@ void PaintButton(HDC dc, const RECT& box, const std::wstring& text, float glow) 
 void PaintChoices(HDC dc, const Layout& l, int unit) {
     PaintButton(dc, l.start, Label(L"Start", L"A"), g_glow.start);
     PaintButton(dc, l.exit, Label(L"Exit", L"B"), g_glow.exit);
+    if (g_keep_compiler) return;
     int middle = (l.delete_toggle.top + l.delete_toggle.bottom) / 2;
     RECT box{l.delete_toggle.left, middle - unit / 2, l.delete_toggle.left + unit, middle + unit / 2};
     FillBox(dc, box, Mix(g_colors.bar_empty, g_colors.bar_full, g_glow.toggle));
@@ -641,6 +649,8 @@ void DeleteCompiler() {
     else LOGR("Game code: compiler folder deleted");
 }
 
+void ToggleDelete() { g_delete_compiler = !g_delete_compiler && !g_keep_compiler; }
+
 void CloseWindowWith(HWND hwnd, bool start) {
     g_start = start;
     if (g_progress.stage == Stage::Ready && g_delete_compiler) DeleteCompiler();
@@ -657,7 +667,7 @@ void OnClick(HWND hwnd, LPARAM lp) {
     POINT at{short(LOWORD(lp)), short(HIWORD(lp))};
     if (PtInRect(&l.start, at)) CloseWindowWith(hwnd, true);
     else if (PtInRect(&l.exit, at)) CloseWindowWith(hwnd, false);
-    else if (PtInRect(&l.delete_toggle, at)) g_delete_compiler = !g_delete_compiler;
+    else if (PtInRect(&l.delete_toggle, at)) ToggleDelete();
 }
 
 // a controller's A starts, B leaves and X ticks the delete box, once ready; on the press, not the hold
@@ -667,7 +677,7 @@ void PollController(HWND hwnd) {
     uint16_t pressed = now & ~held;
     held = now;
     if (g_progress.stage != Stage::Ready) return;
-    if (pressed & XINPUT_GAMEPAD_X) g_delete_compiler = !g_delete_compiler;
+    if (pressed & XINPUT_GAMEPAD_X) ToggleDelete();
     if (pressed & XINPUT_GAMEPAD_A) CloseWindowWith(hwnd, true);
     else if (pressed & XINPUT_GAMEPAD_B) CloseWindowWith(hwnd, false);
 }
@@ -712,7 +722,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             OnClick(hwnd, lp);
             return 0;
         case WM_KEYDOWN:
-            if (ready && wp == VK_SPACE) g_delete_compiler = !g_delete_compiler;
+            if (ready && wp == VK_SPACE) ToggleDelete();
             if (ready && (wp == VK_RETURN || wp == VK_ESCAPE)) CloseWindowWith(hwnd, wp == VK_RETURN);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;

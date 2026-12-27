@@ -43,6 +43,10 @@ struct GameInfo {
     bool (*frame_colour)(float m[9]);
     uint32_t (*language)();  // the console's language, an XC_LANGUAGE id, null for English
     const char* version = nullptr;  // the release, in the log's first line
+    // the title's own xbe as found in the game files, before it is translated and booted; may replace it, with a title
+    // update's changes say. The code is built again whenever the result changes. With several images each executable then
+    // builds only its own code, when it starts. Windows only.
+    void (*program)(std::vector<uint8_t>& xbe) = nullptr;
 };
 extern const GameInfo kGame;
 

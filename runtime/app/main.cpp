@@ -315,7 +315,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     // a setup step the game runs without a window (RecompLauncher's --prepare, a game's own tool flags) may run
     // beside the game: its own log, so it neither rotates nor truncates the game's
     const wchar_t* cmd = GetCommandLineW();
-    if (std::wcsstr(cmd, L"--prepare") || std::wcsstr(cmd, L"--ai-movies") || std::wcsstr(cmd, L"--ai-textures"))
+    if (std::wcsstr(cmd, L"--prepare") || std::wcsstr(cmd, L"--ai-movies") || std::wcsstr(cmd, L"--ai-textures") ||
+        std::wcsstr(cmd, L"--import-dlc"))
         log += "-setup";
     std::filesystem::path capture = DroppedCapture();
     logx::Init((app::ExeDir() / "logs").string(), log, relaunched || !capture.empty());
@@ -327,6 +328,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     app::GameFiles game;
     if (!app::FindGame(game)) return 1;
     if (!capture.empty()) return MixDropped(capture, game);
+    if (app::kGame.program) app::kGame.program(game.xbe);
     if (!app::PrepareGameCode(game)) return 1;
 
     bool splash = app::OpenSplash(), handover = app::StartHandover();

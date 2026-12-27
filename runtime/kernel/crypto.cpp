@@ -1,7 +1,18 @@
 #include "kernel/crypto.h"
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#define CRYPTO_X64 1
+#include <immintrin.h>
+#ifdef _WIN32
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#endif
 
 namespace crypto {
 
@@ -41,6 +52,65 @@ void Block(Sha& s, const uint8_t* p) {
     s.h[4] += e;
 }
 
+#ifdef CRYPTO_X64
+#if defined(__clang__) || defined(__GNUC__)
+#define SHA_CODE __attribute__((target("sha,ssse3,sse4.1")))
+#else
+#define SHA_CODE
+#endif
+
+bool HasShaInstructions() {
+#ifdef _WIN32
+    int top[4], one[4], seven[4];
+    __cpuid(top, 0);
+    if (top[0] < 7) return false;
+    __cpuid(one, 1);
+    __cpuidex(seven, 7, 0);
+    const uint32_t ecx = uint32_t(one[2]), ebx = uint32_t(seven[1]);
+#else
+    uint32_t a, b, ecx, d, ebx, c;
+    if (!__get_cpuid(1, &a, &b, &ecx, &d) || !__get_cpuid_count(7, 0, &a, &ebx, &c, &d)) return false;
+#endif
+    return (ebx >> 29 & 1) && (ecx >> 9 & 1) && (ecx >> 19 & 1);  // SHA, SSSE3, SSE4.1
+}
+
+// the same rounds with the processor's SHA instructions, four at a time
+SHA_CODE void BlocksX64(uint32_t h[5], const uint8_t* p, size_t blocks) {
+    const __m128i reverse = _mm_set_epi64x(0x0001020304050607, 0x08090A0B0C0D0E0F);
+    __m128i abcd = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(h)), 0x1B);
+    __m128i e = _mm_set_epi32(int(h[4]), 0, 0, 0);
+    for (; blocks; blocks--, p += 64) {
+        const __m128i abcd_before = abcd, e_before = e;
+        __m128i w[4], last = e;  // the last 16 words, and a to d of the group before
+        for (int g = 0; g < 20; g++) {
+            __m128i& m = w[g % 4];
+            if (g < 4)
+                m = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + g * 16)), reverse);
+            else
+                m = _mm_sha1msg2_epu32(_mm_xor_si128(_mm_sha1msg1_epu32(m, w[(g + 1) % 4]), w[(g + 2) % 4]), w[(g + 3) % 4]);
+            const __m128i in = g ? _mm_sha1nexte_epu32(last, m) : _mm_add_epi32(last, m);
+            last = abcd;
+            abcd = g < 5    ? _mm_sha1rnds4_epu32(abcd, in, 0)
+                   : g < 10 ? _mm_sha1rnds4_epu32(abcd, in, 1)
+                   : g < 15 ? _mm_sha1rnds4_epu32(abcd, in, 2)
+                            : _mm_sha1rnds4_epu32(abcd, in, 3);
+        }
+        e = _mm_sha1nexte_epu32(last, e_before);
+        abcd = _mm_add_epi32(abcd, abcd_before);
+    }
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(h), _mm_shuffle_epi32(abcd, 0x1B));
+    h[4] = uint32_t(_mm_extract_epi32(e, 3));
+}
+#endif
+
+void Blocks(Sha& s, const uint8_t* p, size_t blocks) {
+#ifdef CRYPTO_X64
+    static const bool fast = HasShaInstructions();
+    if (fast) return BlocksX64(s.h, p, blocks);
+#endif
+    for (; blocks; blocks--, p += 64) Block(s, p);
+}
+
 }  // namespace
 
 void ShaInit(void* ctx) {
@@ -56,11 +126,17 @@ void ShaInit(void* ctx) {
 void ShaUpdate(void* ctx, const uint8_t* data, size_t len) {
     Sha s;
     std::memcpy(&s, ctx, sizeof(s));
-    for (size_t i = 0; i < len; i++) {
-        s.buf[s.bytes % 64] = data[i];
-        s.bytes++;
-        if (s.bytes % 64 == 0) Block(s, s.buf);
+    const size_t held = s.bytes % 64;
+    s.bytes += len;
+    if (held) {
+        size_t n = std::min(len, 64 - held);
+        std::memcpy(s.buf + held, data, n);
+        data += n;
+        len -= n;
+        if (held + n == 64) Blocks(s, s.buf, 1);
     }
+    Blocks(s, data, len / 64);
+    if (len % 64) std::memcpy(s.buf, data + len / 64 * 64, len % 64);
     std::memcpy(ctx, &s, sizeof(s));
 }
 
