@@ -71,11 +71,7 @@ void PutSystemTime(uint32_t va, uint64_t t) {
     W32(va + 4, uint32_t(t >> 32));
 }
 
-uint64_t InterruptTime() {
-    using namespace std::chrono;
-    static const auto start = steady_clock::now();
-    return uint64_t(duration_cast<nanoseconds>(steady_clock::now() - start).count() / 100);
-}
+uint64_t InterruptTime() { return uint64_t(GuestNs() / 100); }
 
 }  // namespace
 
@@ -108,10 +104,8 @@ void InitKernelData() {
     W32(DataAddress(157), 10000);  // 1 ms in 100 ns units
     // the start of the clock
     std::thread([] {
-        auto start = std::chrono::steady_clock::now();
         for (;;) {
-            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
-            W32(g_tick_count_va, uint32_t(ms));
+            W32(g_tick_count_va, uint32_t(GuestNs() / 1000000));
             PutSystemTime(DataAddress(120), InterruptTime());
             PutSystemTime(DataAddress(154), uint64_t(Now100ns()));
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -282,9 +276,7 @@ KERNEL_EXPORT(228, NtSetSystemTime, 2) {
 constexpr uint64_t kPerfFrequency = 3375000;
 
 KERNEL_EXPORT(126, KeQueryPerformanceCounter, 0) {
-    using namespace std::chrono;
-    static const auto start = steady_clock::now();
-    uint64_t ns = uint64_t(duration_cast<nanoseconds>(steady_clock::now() - start).count());
+    uint64_t ns = uint64_t(GuestNs());
     uint64_t v = ns / 1000000000ull * kPerfFrequency + ns % 1000000000ull * kPerfFrequency / 1000000000ull;
     ctx.edx = uint32_t(v >> 32);
     return uint32_t(v);
@@ -841,9 +833,16 @@ KERNEL_EXPORT(255, PsCreateSystemThreadEx, 10) {
     bool suspended = a[7] & 0xFF;
     uint32_t system = a[9];
     ThreadRef t = CreateThread(stack ? stack : 0x10000, tls, system, start, context, suspended);
-    if (handle_out) W32(handle_out, NewHandle(t));
+    // the handle and id are published before the thread runs (it may read them); on a failed start they are released again
+    uint32_t h = handle_out ? NewHandle(t) : 0;
+    if (handle_out) W32(handle_out, h);
     if (id_out) W32(id_out, t->id);
-    StartThread(t);
+    if (!StartThread(t)) {
+        if (h) CloseHandle(h);
+        if (handle_out) W32(handle_out, 0);
+        if (id_out) W32(id_out, 0);
+        return 0xC000009A;  // STATUS_INSUFFICIENT_RESOURCES
+    }
     return kSuccess;
 }
 
@@ -895,9 +894,15 @@ KERNEL_EXPORT(104, KeGetCurrentThread, 0) { return Current()->ethread; }
 
 KERNEL_EXPORT(254, PsCreateSystemThread, 5) {
     ThreadRef t = CreateThread(0x10000, 0, 0, a[2], a[3], false);
-    if (a[0]) W32(a[0], NewHandle(t));
+    uint32_t h = a[0] ? NewHandle(t) : 0;
+    if (a[0]) W32(a[0], h);
     if (a[1]) W32(a[1], t->id);
-    StartThread(t);
+    if (!StartThread(t)) {
+        if (h) CloseHandle(h);
+        if (a[0]) W32(a[0], 0);
+        if (a[1]) W32(a[1], 0);
+        return 0xC000009A;  // STATUS_INSUFFICIENT_RESOURCES
+    }
     return kSuccess;
 }
 
@@ -1282,11 +1287,16 @@ KERNEL_EXPORT(29, ExSaveNonVolatileSetting, 4) {
 // widescreen (a 4:3 output plays the console's 4:3), 480p
 static uint32_t VideoFlags() { return (app::Widescreen() ? 0x00010000 : 0) | 0x00080000; }
 
+static uint32_t Language() {
+    // the game's own choice if it makes one, else the language setting
+    return app::kGame.language ? app::kGame.language() : app::Get().language;
+}
+
 KERNEL_EXPORT(24, ExQueryNonVolatileSetting, 5) {
     uint32_t index = a[0], type_out = a[1], value = a[2], len = a[3], result_len = a[4];
     uint32_t v = 0;
     switch (index) {
-        case 7: v = app::Get().language; break;    // XC_LANGUAGE, the language setting
+        case 7: v = Language(); break;             // XC_LANGUAGE
         case 8: v = VideoFlags(); break;          // XC_VIDEO_FLAGS
         case 9: v = 0; break;                      // XC_AUDIO_FLAGS stereo
         case 0x103: v = 0x00400100; break;         // XC_FACTORY_AV_REGION NTSC-M
@@ -1299,7 +1309,7 @@ KERNEL_EXPORT(24, ExQueryNonVolatileSetting, 5) {
         // the whole EEPROM image: user settings live at 0xC0 onwards
         if (type_out) W32(type_out, 3);  // REG_BINARY
         if (value && len >= 0x100) {
-            W32(value + 0xE8, app::Get().language);   // language
+            W32(value + 0xE8, Language());            // language
             W32(value + 0xEC, VideoFlags());          // video flags
             W32(value + 0xF0, 0);                     // audio flags, stereo
             W32(value + 0x58, 0x00400100);            // factory video standard

@@ -1,3 +1,4 @@
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -5,9 +6,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -20,6 +21,7 @@
 #include "kernel/kernel.h"
 #include "xdk/hle.h"
 
+#ifdef _WIN32
 #include <intrin.h>
 
 // the C runtime functions the game code DLL calls, passed on to the DLLs that have them
@@ -40,6 +42,7 @@
 #pragma comment(linker, "/EXPORT:exp2=ucrtbase.exp2")
 #pragma comment(linker, "/EXPORT:ldexp=ucrtbase.ldexp")
 #pragma comment(linker, "/EXPORT:frexp=ucrtbase.frexp")
+#endif
 
 namespace {
 
@@ -66,6 +69,17 @@ constexpr uint32_t kKernelThunkBase = 0xFE000000;
 namespace dispatch {
 
 // the game code DLL and its tables; data comes by name, as the delay loaded imports carry only functions
+#ifndef _WIN32
+// Linux: the recompiled code is linked into the executable, its tables are plain symbols
+bool Load(const std::filesystem::path&) {
+    g_mappings = X86FuncMappings;
+    g_continuations = X86Continuations;
+    g_lo = X86CodeBase;
+    g_hi = X86CodeEnd;
+    g_entry = X86EntryPoint;
+    return true;
+}
+#else
 bool Load(const std::filesystem::path& dll) {
     HMODULE m = LoadLibraryW(dll.c_str());
     if (!m) return false;
@@ -85,6 +99,7 @@ bool Load(const std::filesystem::path& dll) {
     g_entry = *entry;
     return true;
 }
+#endif
 
 uint32_t EntryPoint() { return g_entry; }
 bool InCode(uint32_t va) { return va >= g_lo && va < g_hi; }
@@ -232,16 +247,21 @@ uint32_t CallGuest(X86Context& ctx, uint32_t fn, const uint32_t* args, size_t co
 }  // namespace kernel
 
 namespace kernel {
-// return addresses found on the guest stack, the cheapest way to place a guest event
+std::vector<StackEntry> GuestStack(const X86Context& ctx, int words) {
+    std::vector<StackEntry> out;
+    for (int i = 0; i < words; i++) {
+        uint32_t offset = uint32_t(i) * 4;
+        if (!mem::IsCommitted(ctx.esp + offset)) break;
+        uint32_t v = R32(ctx.esp + offset);
+        if (dispatch::InCode(v)) out.push_back({offset, v});
+    }
+    return out;
+}
+
 void LogGuestStack(X86Context& ctx, int words) {
     LOGE("  eax %08X ecx %08X edx %08X ebx %08X esp %08X ebp %08X esi %08X edi %08X", ctx.eax, ctx.ecx, ctx.edx, ctx.ebx,
          ctx.esp, ctx.ebp, ctx.esi, ctx.edi);
-    for (int i = 0; i < words; i++) {
-        uint32_t a = ctx.esp + uint32_t(i) * 4;
-        if (!mem::IsCommitted(a)) break;
-        uint32_t v = R32(a);
-        if (dispatch::InCode(v)) LOGE("  [esp+%03X] %08X", i * 4, v);
-    }
+    for (const StackEntry& e : GuestStack(ctx, words)) LOGE("  [esp+%03X] %08X", e.offset, e.returns_to);
 }
 }  // namespace kernel
 
@@ -249,7 +269,9 @@ void x86_trap(X86Context& ctx, uint32_t va, const char* what) {
     LOGE("guest trap at %08X: %s", va, what);
     kernel::LogGuestStack(ctx, 64);
     logx::Flush();
+#ifdef _WIN32
     __debugbreak();
+#endif
     std::abort();
 }
 
@@ -273,12 +295,21 @@ void x86_priv(X86Context& ctx, uint32_t va, const char* what) {
     (void)ctx;
 }
 
+// debug titles print through OutputDebugString; the other services (prompt, symbol loads) have no debugger to answer
+void x86_debug_service(X86Context& ctx) {
+    constexpr uint32_t kPrint = 1;
+    if (ctx.eax == kPrint) {
+        std::string text = kernel::ReadAnsiString(ctx.ecx);
+        while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+        LOGR("debug print: %s", text.c_str());
+    }
+    ctx.eax = 0;
+}
+
 // the guest measured time against a 733.33 MHz time stamp counter
 uint64_t x86_rdtsc() {
-    using namespace std::chrono;
-    static const auto start = steady_clock::now();
-    auto ns = duration_cast<nanoseconds>(steady_clock::now() - start).count();
-    uint64_t sec = uint64_t(ns) / 1000000000ull, rem = uint64_t(ns) % 1000000000ull;
+    uint64_t ns = uint64_t(kernel::GuestNs());
+    uint64_t sec = ns / 1000000000ull, rem = ns % 1000000000ull;
     return sec * 733333333ull + rem * 733333333ull / 1000000000ull;
 }
 

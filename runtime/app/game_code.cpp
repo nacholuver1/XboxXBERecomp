@@ -21,6 +21,7 @@
 #include <toml++/toml.hpp>
 
 #include "app/app.h"
+#include "app/panel.h"
 #include "core/input.h"
 #include "core/log.h"
 #include "hook_exports.h"
@@ -55,12 +56,36 @@ constexpr wchar_t kLinkFlags[] = L"/dll /noentry /nodefaultlib /machine:x64 /opt
 constexpr uint64_t kJobMemory = 512ull << 20;  // a compiler's peak on the biggest file is about half of this
 constexpr uint64_t kDiskNeeded = 1ull << 30;    // both images' sources, objects and DLLs, with room to spare
 
-// the window's colours
-constexpr COLORREF kBackground = RGB(10, 11, 10);
-constexpr COLORREF kText = RGB(227, 232, 219);
-constexpr COLORREF kDim = RGB(145, 153, 138);
-constexpr COLORREF kBarEmpty = RGB(28, 33, 26);
-constexpr COLORREF kBarFull = RGB(145, 158, 130);
+// the window's colours, from the settings panel's
+struct WindowColors {
+    COLORREF background;
+    COLORREF text;
+    COLORREF dim;
+    COLORREF bar_empty;
+    COLORREF bar_full;
+};
+WindowColors g_colors;
+
+COLORREF ToColorRef(const ImVec4& c) {
+    return RGB(BYTE(c.x * 255.0f + 0.5f), BYTE(c.y * 255.0f + 0.5f), BYTE(c.z * 255.0f + 0.5f));
+}
+
+COLORREF Mix(COLORREF from, COLORREF to, float t) {
+    auto channel = [t](int a, int b) { return BYTE(a + (b - a) * t + 0.5f); };
+    return RGB(channel(GetRValue(from), GetRValue(to)), channel(GetGValue(from), GetGValue(to)),
+               channel(GetBValue(from), GetBValue(to)));
+}
+
+WindowColors PanelColors() {
+    const panel::Colors& colors = panel::GetColors();
+    WindowColors c;
+    c.background = ToColorRef(colors.background);
+    c.text = ToColorRef(colors.text);
+    c.dim = Mix(c.text, c.background, 0.35f);
+    c.bar_empty = ToColorRef(colors.button);
+    c.bar_full = ToColorRef(colors.heading);
+    return c;
+}
 
 enum class Stage { Translating, Compiling, Linking, Ready };
 
@@ -81,6 +106,7 @@ std::wstring g_failure;  // the step that failed, written by the build thread be
 HWND g_window = nullptr;
 bool g_start = false;  // the player picked Start once the game was ready
 bool g_delete_compiler = false;  // ticked on the ready page
+bool g_keep_compiler = false;    // another executable still has its code to build, so the box is not there
 uint64_t g_compiler_bytes = 0;
 constexpr UINT kBuildDone = WM_APP + 1;
 
@@ -126,7 +152,8 @@ std::vector<Image> Images() {
 
 fs::path WorkDir(const Image& image) { return CompilerDir() / "work" / image.exe; }
 fs::path CodeDll(const Image& image) { return ExeDir() / (image.exe + L".dll"); }
-fs::path StampFile(const Image& image) { return WorkDir(image) / "built.txt"; }
+// beside the DLL, so deleting the compiler folder keeps it
+fs::path StampFile(const Image& image) { return ExeDir() / (image.exe + L"_built.txt"); }
 std::wstring Quote(const fs::path& path) { return L"\"" + path.wstring() + L"\""; }
 fs::path CompileLog() { return ExeDir() / "logs" / "compile.log"; }
 
@@ -186,6 +213,12 @@ bool ReadXbe(const GameFiles& game, const char* name, std::vector<uint8_t>& out)
 std::vector<Target> StaleTargets(const GameFiles& game, std::vector<Image>& images) {
     std::vector<Target> stale;
     for (Image& image : images) {
+        // GameInfo::program may have changed this executable's xbe. What it makes of the others is only known when they run,
+        // and they are built then
+        if (kGame.program && image.xbe != IMAGE_XBE) {
+            g_keep_compiler = true;
+            continue;
+        }
         Target target{&image};
         if (!ReadXbe(game, image.xbe.c_str(), target.xbe)) {
             LOGR("Game code: no %s in the game files, %ls is not built", image.xbe.c_str(), image.exe.c_str());
@@ -523,41 +556,59 @@ Layout Arrange(const RECT& client, int unit) {
     return l;
 }
 
-// the ready page's buttons, with the controller button that presses each
+// how lit each ready page control is, 0 to 1, fading with the cursor over it
+struct Glow {
+    float start = 0;
+    float exit = 0;
+    float toggle = 0;
+};
+Glow g_glow;
+bool g_controller = false;  // one is connected, so the labels name its buttons
+constexpr float kFadeMs = 120.0f;
+
+std::wstring Label(const std::wstring& text, const wchar_t* button) {
+    return g_controller ? text + L" (" + button + L")" : text;
+}
+
+void PaintButton(HDC dc, const RECT& box, const std::wstring& text, float glow) {
+    FillBox(dc, box, Mix(g_colors.bar_empty, g_colors.bar_full, glow));
+    DrawLine(dc, box, text, Mix(g_colors.text, g_colors.background, glow), DT_CENTER);
+}
+
 void PaintChoices(HDC dc, const Layout& l, int unit) {
-    FillBox(dc, l.start, kBarFull);
-    DrawLine(dc, l.start, L"Start (A)", kBackground, DT_CENTER);
-    FillBox(dc, l.exit, kBarEmpty);
-    DrawLine(dc, l.exit, L"Exit (B)", kText, DT_CENTER);
+    PaintButton(dc, l.start, Label(L"Start", L"A"), g_glow.start);
+    PaintButton(dc, l.exit, Label(L"Exit", L"B"), g_glow.exit);
+    if (g_keep_compiler) return;
     int middle = (l.delete_toggle.top + l.delete_toggle.bottom) / 2;
     RECT box{l.delete_toggle.left, middle - unit / 2, l.delete_toggle.left + unit, middle + unit / 2};
-    FillBox(dc, box, kBarEmpty);
-    if (g_delete_compiler) InflateRect(&box, -unit / 4, -unit / 4);
-    if (g_delete_compiler) FillBox(dc, box, kBarFull);
+    FillBox(dc, box, Mix(g_colors.bar_empty, g_colors.bar_full, g_glow.toggle));
+    InflateRect(&box, -unit / 4, -unit / 4);
+    if (g_delete_compiler) FillBox(dc, box, Mix(g_colors.bar_full, g_colors.background, g_glow.toggle));
     RECT label = l.delete_toggle;
     label.left += unit * 3 / 2;
     std::wstring megabytes = std::to_wstring(g_compiler_bytes >> 20);
-    DrawLine(dc, label, L"Delete the compiler files, " + megabytes + L" MB (X)", kText, DT_LEFT);
+    std::wstring text = Label(L"Delete the compiler files, " + megabytes + L" MB", L"X");
+    DrawLine(dc, label, text, g_colors.text, DT_LEFT);
 }
 
 void Paint(HDC dc, const RECT& client, int unit) {
     Layout l = Arrange(client, unit);
     bool ready = g_progress.stage == Stage::Ready;
-    FillBox(dc, client, kBackground);
+    FillBox(dc, client, g_colors.background);
     SetBkMode(dc, TRANSPARENT);
     const wchar_t* heading = ready ? L"The game is ready." : L"Preparing the game for this PC. This only happens once.";
-    DrawLine(dc, l.heading, heading, kText, DT_LEFT);
-    DrawLine(dc, l.stage, StageText(), kDim, DT_LEFT);
-    FillBox(dc, l.bar, kBarEmpty);
+    DrawLine(dc, l.heading, heading, g_colors.text, DT_LEFT);
+    DrawLine(dc, l.stage, StageText(), g_colors.dim, DT_LEFT);
+    FillBox(dc, l.bar, g_colors.bar_empty);
     RECT filled = l.bar;
     filled.right = l.bar.left + LONG(float(l.bar.right - l.bar.left) * Fraction());
-    FillBox(dc, filled, kBarFull);
+    FillBox(dc, filled, g_colors.bar_full);
     if (ready) {
         PaintChoices(dc, l, unit);
         return;
     }
-    DrawLine(dc, l.bottom, std::to_wstring(int(Fraction() * 100.0f)) + L"%", kDim, DT_LEFT);
-    DrawLine(dc, l.bottom, TimeLeftText(), kDim, DT_RIGHT);
+    DrawLine(dc, l.bottom, std::to_wstring(int(Fraction() * 100.0f)) + L"%", g_colors.dim, DT_LEFT);
+    DrawLine(dc, l.bottom, TimeLeftText(), g_colors.dim, DT_RIGHT);
 }
 
 int Unit(HWND hwnd) { return MulDiv(10, GetDpiForWindow(hwnd), 96); }
@@ -598,6 +649,8 @@ void DeleteCompiler() {
     else LOGR("Game code: compiler folder deleted");
 }
 
+void ToggleDelete() { g_delete_compiler = !g_delete_compiler && !g_keep_compiler; }
+
 void CloseWindowWith(HWND hwnd, bool start) {
     g_start = start;
     if (g_progress.stage == Stage::Ready && g_delete_compiler) DeleteCompiler();
@@ -614,7 +667,7 @@ void OnClick(HWND hwnd, LPARAM lp) {
     POINT at{short(LOWORD(lp)), short(HIWORD(lp))};
     if (PtInRect(&l.start, at)) CloseWindowWith(hwnd, true);
     else if (PtInRect(&l.exit, at)) CloseWindowWith(hwnd, false);
-    else if (PtInRect(&l.delete_toggle, at)) g_delete_compiler = !g_delete_compiler;
+    else if (PtInRect(&l.delete_toggle, at)) ToggleDelete();
 }
 
 // a controller's A starts, B leaves and X ticks the delete box, once ready; on the press, not the hold
@@ -624,9 +677,32 @@ void PollController(HWND hwnd) {
     uint16_t pressed = now & ~held;
     held = now;
     if (g_progress.stage != Stage::Ready) return;
-    if (pressed & XINPUT_GAMEPAD_X) g_delete_compiler = !g_delete_compiler;
+    if (pressed & XINPUT_GAMEPAD_X) ToggleDelete();
     if (pressed & XINPUT_GAMEPAD_A) CloseWindowWith(hwnd, true);
     else if (pressed & XINPUT_GAMEPAD_B) CloseWindowWith(hwnd, false);
+}
+
+float Approach(float glow, bool lit, float step) {
+    return lit ? std::min(glow + step, 1.0f) : std::max(glow - step, 0.0f);
+}
+
+// the cursor is read, not tracked, so leaving the window or another window over it unlights too
+void UpdateReadyPage(HWND hwnd) {
+    static int64_t last = NowMs();
+    int64_t now = NowMs();
+    float step = float(now - last) / kFadeMs;
+    last = now;
+    g_controller = input::AnyController();
+    POINT at;
+    GetCursorPos(&at);
+    bool over = WindowFromPoint(at) == hwnd;
+    ScreenToClient(hwnd, &at);
+    RECT client;
+    GetClientRect(hwnd, &client);
+    Layout l = Arrange(client, Unit(hwnd));
+    g_glow.start = Approach(g_glow.start, over && PtInRect(&l.start, at), step);
+    g_glow.exit = Approach(g_glow.exit, over && PtInRect(&l.exit, at), step);
+    g_glow.toggle = Approach(g_glow.toggle, over && PtInRect(&l.delete_toggle, at), step);
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -638,6 +714,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ERASEBKGND:
             return 1;
         case WM_TIMER:
+            if (ready) UpdateReadyPage(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
             PollController(hwnd);
             return 0;
@@ -645,7 +722,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             OnClick(hwnd, lp);
             return 0;
         case WM_KEYDOWN:
-            if (ready && wp == VK_SPACE) g_delete_compiler = !g_delete_compiler;
+            if (ready && wp == VK_SPACE) ToggleDelete();
             if (ready && (wp == VK_RETURN || wp == VK_ESCAPE)) CloseWindowWith(hwnd, wp == VK_RETURN);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -672,6 +749,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 // centred on the primary monitor, sized for its DPI, in the message font
 HWND OpenWindow() {
+    g_colors = PanelColors();
     HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc{sizeof(wc)};
     wc.lpfnWndProc = WndProc;
@@ -693,7 +771,7 @@ HWND OpenWindow() {
     NONCLIENTMETRICSW metrics{sizeof(metrics)};
     SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, dpi);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, LONG_PTR(CreateFontIndirectW(&metrics.lfMessageFont)));
-    SetTimer(hwnd, 1, 50, nullptr);  // the controller is read with each repaint
+    SetTimer(hwnd, 1, 16, nullptr);  // the controller and cursor are read with each repaint
     ShowWindow(hwnd, SW_SHOW);
     return hwnd;
 }

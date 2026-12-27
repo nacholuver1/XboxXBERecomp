@@ -1,0 +1,155 @@
+// Linux: the entry point. <exe> <game path> [--seconds N] [--renderer null|vulkan] [--audio null|sdl] [--render-percent N]
+// [--<option>[=0|1]]: finds the game (a disc image or a folder), boots the guest and keeps the main thread for the
+// window's events (Vulkan) or just the clock (null).
+// A SIGINT, SIGTERM or a closed window ends the run through the same clean exit as --seconds.
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <charconv>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <thread>
+
+#include "app/app.h"
+#include "app/game_info.h"
+#include "core/input.h"
+#include "core/log.h"
+#include "image_symbols.h"
+#include "kernel/kernel.h"
+#include "linux/audio_linux.h"
+#include "linux/crash_linux.h"
+#include "linux/paths_linux.h"
+#include "linux/window_linux.h"
+
+namespace {
+std::atomic<bool> g_signal{false};
+static_assert(std::atomic<bool>::is_always_lock_free, "signal flag must be lock-free");
+void OnSignal(int) { g_signal.store(true); }
+
+// --<key>, --<key>=1 or --<key>=0 for the game's on/off options (GameInfo::options)
+bool SetOption(const char* arg) {
+    if (std::strncmp(arg, "--", 2)) return false;
+    for (const app::Option& o : app::kGame.options) {
+        const size_t n = std::strlen(o.key);
+        if (!o.flag || std::strncmp(arg + 2, o.key, n)) continue;
+        const char* rest = arg + 2 + n;
+        if (!*rest || !std::strcmp(rest, "=1")) *o.flag = true;
+        else if (!std::strcmp(rest, "=0")) *o.flag = false;
+        else continue;
+        return true;
+    }
+    return false;
+}
+
+int UnknownOption(const char* arg) {
+    std::fprintf(stderr, "unknown option or missing value: %s\noptions: --seconds N, --renderer null|vulkan, "
+                         "--audio null|sdl, --render-percent N", arg);
+    for (const app::Option& o : app::kGame.options)
+        if (o.flag) std::fprintf(stderr, ", --%s[=0|1]", o.key);
+    std::fprintf(stderr, "\n");
+    return 2;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    int seconds = 0;
+    int render_percent = 0;  // 0: as settings.toml says
+    bool relaunched = false;  // kernel::Relaunch started this image again: the session and its log carry on
+    const char* renderer = std::getenv("XBE_RENDERER");
+    if (!renderer) renderer = "vulkan";  // --renderer null: a headless run
+    const char* audio_out = nullptr;
+    for (int i = 1; i < argc; i++) {
+        if (!std::strcmp(argv[i], "--seconds") && i + 1 < argc && std::isdigit(uint8_t(argv[i + 1][0])))
+            seconds = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--renderer") && i + 1 < argc) renderer = argv[++i];
+        else if (!std::strcmp(argv[i], "--audio") && i + 1 < argc) audio_out = argv[++i];
+        else if (!std::strcmp(argv[i], "--render-percent")) {
+            const char* v = i + 1 < argc ? argv[++i] : "";
+            const char* end = v + std::strlen(v);
+            const auto [stop, error] = std::from_chars(v, end, render_percent);
+            if (error != std::errc() || stop != end) {
+                std::fprintf(stderr, "--render-percent takes a number from 20 to 300, not '%s'\n", v);
+                return 2;
+            }
+            render_percent = std::clamp(render_percent, 20, 300);
+        }
+        else if (!std::strcmp(argv[i], "--relaunched")) relaunched = true;
+        else if (argv[i][0] != '-') app::Get().game_path = argv[i];
+        else if (!SetOption(argv[i])) return UnknownOption(argv[i]);
+    }
+    if (std::strcmp(renderer, "null") && std::strcmp(renderer, "vulkan")) {
+        std::fprintf(stderr, "--renderer takes null or vulkan, not '%s'\n", renderer);
+        return 2;
+    }
+    if (audio_out && std::strcmp(audio_out, "null") && std::strcmp(audio_out, "sdl")) {
+        std::fprintf(stderr, "--audio takes null or sdl, not '%s'\n", audio_out);
+        return 2;
+    }
+    linuxwin::g_use_vulkan = !std::strcmp(renderer, "vulkan");
+    // the sound follows the renderer unless --audio says: a window plays sound, a headless run drops it
+    const bool sdl_audio = audio_out ? !std::strcmp(audio_out, "sdl") : linuxwin::g_use_vulkan.load();
+    linuxaudio::g_output = sdl_audio ? linuxaudio::Output::Sdl : linuxaudio::Output::Null;
+#ifdef __APPLE__
+    // the shader compiler beside the executable, unless XBE_DXC_DIR names another
+    const std::filesystem::path own = linuxpaths::SelfExe().parent_path();
+    std::error_code own_ec;
+    if (std::filesystem::exists(own / "libdxcompiler.dylib", own_ec)) setenv("XBE_DXC_DIR", own.c_str(), 0);
+#endif
+    std::signal(SIGPIPE, SIG_IGN);
+    std::signal(SIGINT, OnSignal);
+    std::signal(SIGTERM, OnSignal);
+    std::string log = app::kGame.log;
+    if (app::Instance() > 1) log += "-" + std::to_string(app::Instance());
+    // settings, logs and saves: the XDG folders, or beside the exe (portable.txt) or RECOMPLAUNCHER_DATA (linux/paths_linux.h)
+    const std::filesystem::path data = linuxpaths::DataDir();
+    const std::string log_dir = (data / "logs").string();
+    logx::Init(log_dir, log, relaunched);
+    linuxcrash::Install(log_dir.c_str());
+    if (std::string n = linuxpaths::FallbackNote(); !n.empty()) LOGR("note: %s", n.c_str());
+    LOGR("folders: data %s, settings %s%s", data.string().c_str(), linuxpaths::ConfigDir().string().c_str(),
+         linuxpaths::Overridden() ? " (portable or launcher folder)" : "");
+    app::Load();
+    // the command line wins
+    if (render_percent) app::Get().render_percent = uint32_t(render_percent);
+    for (int i = 1; i < argc; i++) SetOption(argv[i]);
+    if (app::kGame.init) app::kGame.init();
+    app::LogSystem();
+
+    // the window comes before the guest boots: the renderer makes its surface when the title creates its device
+    if (linuxwin::g_use_vulkan && !linuxwin::Open(1280, 720, "Crimson Skies")) {
+        LOGE("The window could not be opened (--renderer null runs without one)");
+        logx::Flush();
+        return 1;
+    }
+    app::GameFiles game;
+    if (!app::FindGame(game)) return 1;
+    if (app::kGame.program) app::kGame.program(game.xbe);
+    if (!app::PrepareGameCode(game)) return 1;
+    input::Init();
+    if (sdl_audio) linuxaudio::InitSdl();  // on this (the main) thread, before the guest asks for a sound device
+    if (app::kGame.window) app::kGame.window(nullptr);
+    std::string hdd = app::Instance() > 1 ? "hdd" + std::to_string(app::Instance()) : "hdd";
+    if (!kernel::Boot(std::move(game.xbe), IMAGE_XBE, game.dir.string(), (data / hdd).string())) {
+        LOGE("The game failed to start");
+        logx::Flush();
+        return 1;
+    }
+    // the guest threads run it; this thread handles the window's events until the time is up or a quit comes
+    auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    while (!g_signal.load() && !linuxwin::g_quit) {
+        if (seconds > 0 && std::chrono::steady_clock::now() >= end) break;
+        if (linuxwin::g_use_vulkan) linuxwin::Pump(50);
+        else std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (g_signal.load() || linuxwin::g_quit) LOGR("quit requested (%s)", g_signal.load() ? "signal" : "window");
+    else LOGR("headless run of %d s over", seconds);
+    logx::Flush();
+    kernel::Shutdown(0);
+    return 0;
+}

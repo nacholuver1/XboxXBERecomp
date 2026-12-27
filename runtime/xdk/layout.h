@@ -75,6 +75,15 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_CDevice_Palettes
 #define XDK_CDevice_Palettes 0xFFFFFFFFu
 #endif
+#ifndef XDK_CDevice_ReportPages
+#define XDK_CDevice_ReportPages 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_OverlaySurface
+#define XDK_CDevice_OverlaySurface 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_OverlayFlip
+#define XDK_CDevice_OverlayFlip 0xFFFFFFFFu
+#endif
 #ifndef XDK_CDevice_RenderTarget
 #define XDK_CDevice_RenderTarget 0xFFFFFFFFu
 #endif
@@ -107,6 +116,9 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #endif
 #ifndef XDK_CDevice_Reports
 #define XDK_CDevice_Reports 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_VertexShaderHandle
+#define XDK_CDevice_VertexShaderHandle 0xFFFFFFFFu
 #endif
 #ifndef XDK_CDevice_BackBufferScale
 #define XDK_CDevice_BackBufferScale 0xFFFFFFFFu
@@ -182,4 +194,25 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #endif
 #ifndef XDK_XPP_Previous
 #define XDK_XPP_Previous 0xFFFFFFFFu
+#endif
+// render state numbers older libraries give D3D_RenderState, where they are not 5849's
+#ifndef XDK_RenderState_Deferred
+#define XDK_RenderState_Deferred 0xFFFFFFFFu
+#endif
+#ifndef XDK_RenderState_DeferredCount
+#define XDK_RenderState_DeferredCount 0xFFFFFFFFu
+#endif
+#ifndef XDK_RenderState_Complex
+#define XDK_RenderState_Complex 0xFFFFFFFFu
+#endif
+#ifndef XDK_RenderState_ComplexAbsent
+#define XDK_RenderState_ComplexAbsent 0u
+#endif
+// D3DTSS_ADDRESSU's number where the sampler states come after the combiner ones (XDK 3911: 10)
+#ifndef XDK_TextureState_Sampler
+#define XDK_TextureState_Sampler 0u
+#endif
+// 1 where DirectSound takes mix bins as a mask (XDK 3911), not a DSMIXBINS list
+#ifndef XDK_MixBins_Mask
+#define XDK_MixBins_Mask 0u
 #endif

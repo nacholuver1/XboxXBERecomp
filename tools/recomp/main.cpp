@@ -43,8 +43,9 @@ static bool ParseExit(const toml::node* n, Hook::Exit& e) {
 // Keys beyond [xbe], [functions], [symbols], [data] and [layout]:
 //   [xbe] data_ranges = [[lo, hi], ...]  bytes in code sections that are never code, hi exclusive
 //   [xbe] trace = [address, ...]  log each call of these functions (caller, arguments) and its eax
-//   [[hook]] at, call, after, on_true, on_false  call a host function before or after a guest instruction;
-//     on_true/on_false make it return bool and name "ret" or an instruction of the same function to jump to
+//   [[hook]] at, call, after, on_true, on_false, optional  call a host function before or after a guest instruction;
+//     on_true/on_false make it return bool and name "ret" or an instruction of the same function to jump to;
+//     optional = true skips it where the image has no such instruction, for a config that serves two builds of an xbe
 //   [[function]] at, end  an entry decoded no further than end (exclusive); it also stops other walks
 //   [[switch]] at, targets  the targets of an indirect jmp, replacing table detection
 //   [xbe] xdk = build  includes <--xdk folder>/<build>/layout.toml
@@ -52,7 +53,8 @@ static bool ParseExit(const toml::node* n, Hook::Exit& e) {
 //     exports X86Symbols, every name's address in this image
 //   [names] name = address  the game's own functions the host replaces or calls, with [xbe] named
 //   [abi] name = ["esi", "stack", ...]  where a [symbols] function takes each API argument when the image does not
-//     use the convention the host declares: a register, or "stack" for the next stack slot, which the callee pops
+//     use the convention the host declares: a register, or "stack" for the next stack slot, which the callee pops;
+//     "skip" is a stack slot the callee pops that holds no API argument
 static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_dir) {
     toml::table t;
     try {
@@ -127,9 +129,11 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
             std::vector<std::string> locs;
             for (auto& x : *a) {
                 std::string s = x.value<std::string>().value_or("");
-                static const std::set<std::string> known{"stack", "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp"};
-                if (!known.count(s)) return fail("\"" + s + "\" is not stack, eax, ebx, ecx, edx, esi, edi or ebp");
-                if (s != "stack" && std::count(locs.begin(), locs.end(), s)) return fail(s + " holds two arguments");
+                static const std::set<std::string> known{"stack", "skip", "eax", "ebx", "ecx", "edx", "esi", "edi",
+                                                         "ebp"};
+                if (!known.count(s)) return fail("\"" + s + "\" is not a register, stack or skip");
+                bool slot = s == "stack" || s == "skip";
+                if (!slot && std::count(locs.begin(), locs.end(), s)) return fail(s + " holds two arguments");
                 locs.push_back(s);
             }
             cfg.abi[name] = locs;
@@ -149,6 +153,7 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
             k.at = uint32_t(*at);
             k.call = *call;
             k.after = (*h)["after"].value_or(false);
+            k.optional = (*h)["optional"].value_or(false);
             cfg.hooks.emplace(k.at, k);
         }
     if (auto a = t["function"].as_array())

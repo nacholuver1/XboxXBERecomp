@@ -159,6 +159,15 @@ struct Surface {
     uint32_t data = 0, format = 0, size = 0;
 };
 
+// vertex registers as the library's start leaves them: 0 0 0 1, colours 3 and 7 white, speculars 4 and 8 zero
+constexpr std::array<std::array<float, 4>, 16> UnsetAttributes() {
+    std::array<std::array<float, 4>, 16> a{};
+    for (auto& v : a) v = {0, 0, 0, 1};
+    a[3] = a[7] = {1, 1, 1, 1};
+    a[4] = a[8] = {0, 0, 0, 0};
+    return a;
+}
+
 struct State {
     std::array<uint32_t, 0x800> simple{};  // simple render states indexed by method / 4
     std::array<uint32_t, kRsMax> rs{};     // deferred and complex render states by D3DRS
@@ -168,6 +177,7 @@ struct State {
     struct Stream {
         uint32_t vb = 0;  // guest D3DVertexBuffer
         uint32_t stride = 0;
+        uint32_t offset = 0;  // of its first vertex in the buffer
     };
     std::array<Stream, 16> streams{};
     uint32_t index_buffer = 0, index_data = 0, base_vertex = 0;
@@ -191,6 +201,9 @@ struct State {
     std::array<stereo::Anchor, stereo::kAnchors> anchors{};
     uint32_t anchor_count = 0;
     uint32_t anchor_first = 0;  // where the points of the latest placement start
+    uint32_t reads_viewport_matrix = 0;  // the title's programs use GetProjectionViewportMatrix
+    // each register's last immediate value, read by draws whose streams leave the register out
+    std::array<std::array<float, 4>, 16> attr = UnsetAttributes();
 };
 
 }  // namespace gpu

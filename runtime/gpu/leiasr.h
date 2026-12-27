@@ -20,6 +20,8 @@ public:
     // draws the woven picture over the bound BGRA8 render target, which has to be the window's own pixels; it leaves
     // its own pipeline, root signature and descriptor heaps on the list. false: the runtime failed, drop the weaver
     virtual bool Weave(ID3D12GraphicsCommandList* list, uint32_t w, uint32_t h) = 0;
+    // the views are gamma encoded bytes: woven in linear light, or as they are. Taken by the next Weave
+    virtual void SetLinear(bool on) = 0;
     // the window lies on the 3D display; true too when the runtime cannot say where that is
     virtual bool OnDisplay() const = 0;
 };

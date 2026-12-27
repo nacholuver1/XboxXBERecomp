@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -126,6 +127,7 @@ bool CloseHandle(uint32_t handle);
 uint32_t DuplicateHandle(uint32_t handle);
 ObjectRef FromPointer(uint32_t guest);  // dispatcher object in guest memory, created on first use
 void Bind(ObjectRef obj, uint32_t guest);
+void Unbind(uint32_t guest);  // drops the strong reference Bind() took (failed thread start)
 ObjectRef FindNamed(const std::string& name);
 void AddNamed(const std::string& name, ObjectRef obj);
 
@@ -141,6 +143,8 @@ int32_t ReleaseSemaphore(Object& o, int32_t count, uint32_t& status);
 int32_t ReleaseMutant(Object& o, uint32_t& status);
 int64_t Now100ns();                           // system time, 100 ns since 1601
 int64_t ToDeadline(int64_t due_100ns);        // relative or absolute to a steady clock deadline in ns
+int64_t GuestNs();                            // steady ns since start that stop while held
+void HoldGuestTime(bool held);                // the guest's clocks stand still while held, any thread
 void QueueDpc(uint32_t dpc, uint32_t arg1, uint32_t arg2);
 struct Thread;
 // apc_routine runs on apc_thread with (apc_context, due low, due high) each time the timer fires
@@ -170,11 +174,19 @@ void RunDpcs(X86Context& ctx);
 void InitKernelData();
 void InitSignatureKeys();                                // XboxSignatureKey from the XBE certificate
 void MigrateSaveSignatures(const std::string& data_dir);  // saves signed with the old zero key
+// return addresses found in the stack's first words, the cheapest way to place a guest event
+struct StackEntry {
+    uint32_t offset;  // from esp
+    uint32_t returns_to;
+};
+std::vector<StackEntry> GuestStack(const X86Context& ctx, int words);
 void LogGuestStack(X86Context& ctx, int words);
+void WriteState(const std::filesystem::path& dir);  // F3: threads.txt, memory.txt and memory.bin
 X86Context& CurrentContext();
 ThreadRef CreateThread(uint32_t stack_size, uint32_t tls_size, uint32_t system_routine, uint32_t start_routine,
                        uint32_t start_context, bool suspended);
-void StartThread(ThreadRef t);
+// false when the host thread could not be created (the guest thread is unregistered again)
+bool StartThread(ThreadRef t);
 [[noreturn]] void ExitThread(uint32_t code);
 void Resume(Thread& t);
 uint32_t Suspend(Thread& t);  // previous count; another thread stops at its next kernel wait, delay or yield
@@ -182,6 +194,7 @@ void SuspendPoint();           // blocks the current thread while it is suspende
 bool RunApcs(Thread& t);
 void QueueApc(Thread& t, uint32_t routine, uint32_t a1, uint32_t a2, uint32_t a3);
 std::vector<ThreadRef> Threads();
+std::vector<ObjectRef> WaitsOn(const Thread& t);  // what its kernel wait blocks on, empty while it runs
 
 // files
 void MountDefaults(const std::string& game_dir, const std::string& data_dir);
@@ -190,6 +203,9 @@ bool DeleteSymbolicLink(const std::string& link);
 std::string QuerySymbolicLink(const std::string& link);
 std::string ResolvePath(const std::string& xbox_path, uint32_t root_handle);  // host path or empty
 bool ReadGameFile(const std::string& xbox_path, std::vector<uint8_t>& out);  // from a host folder or the disc image
+// a host file read in place of one on the disc (path from its root, any case), read only; an empty host puts the disc's
+// own back. Set before the game opens it
+void OverlayFile(const std::string& path, const std::string& host);
 
 // boot
 bool Boot(std::vector<uint8_t> xbe, const std::string& xbe_name, const std::string& game_dir, const std::string& data_dir);
@@ -201,6 +217,15 @@ extern std::string g_launch_file;
 // The display a title keeps up through a quick reboot (D3DDevice_PersistDisplay): its front buffer goes to a file
 // beside launch.bin, and the next instance finds it as a surface at AvGetSavedDataAddress.
 void SavePersistedDisplay(uint32_t common, uint32_t format, uint32_t size, const void* pixels, uint32_t bytes);
+// the same frame at the size the host drew it, BGRA rows without padding
+struct HostPicture {
+    uint32_t w = 0;
+    uint32_t h = 0;
+    std::vector<uint8_t> px;
+};
+void SetHostDisplay(HostPicture picture);  // goes along with the next SavePersistedDisplay
+// the previous instance's picture when these guest pixels are the display it kept, else null; render thread
+const HostPicture* KeptHostDisplay(const void* pixels, uint32_t pitch, uint32_t w, uint32_t h);
 uint32_t SavedDataAddress();
 void SetSavedDataAddress(uint32_t surface);
 // one bit of note carried with the kept display to the next instance

@@ -6,8 +6,14 @@
 
 #include "kernel/kernel.h"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include <pthread.h>
+
+#include "linux/crash_linux.h"
+#endif
 
 namespace kernel {
 
@@ -49,6 +55,15 @@ void SetupGuestBlocks(Thread& t, uint32_t stack_size, uint32_t tls_size) {
     W32(e + 0x12C, t.id);                       // ETHREAD.UniqueThread
 }
 
+// a thread that never ran: give back its guest stack, KPCR and ETHREAD and the reference Bind() took
+void DiscardGuestBlocks(Thread& t) {
+    Unbind(t.ethread);
+    mem::FreeSystem(t.kpcr);
+    mem::FreeSystem(t.ethread);
+    mem::FreeStack(t.stack_top);
+    t.kpcr = t.ethread = t.stack_top = 0;
+}
+
 void InitContext(Thread& t, X86Context& ctx) {
     std::memset(&ctx, 0, sizeof(ctx));
     ctx.esp = (t.tls & ~15u) - 16;
@@ -77,6 +92,40 @@ void MarkExited(Thread& t, uint32_t code) {
     SignalChanged();
 }
 
+#ifndef _WIN32
+void NameHostThread(const char* name) {
+    char n[16];  // Linux keeps 15 characters
+    std::snprintf(n, sizeof(n), "%s", name);
+#ifdef __APPLE__
+    pthread_setname_np(n);
+#else
+    pthread_setname_np(pthread_self(), n);
+#endif
+}
+
+// recompiled code nests host frames as deep as the guest's calls, give it room
+bool Spawn(std::function<void()> fn) {
+    auto* f = new std::function<void()>(std::move(fn));
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, size_t(64) << 20);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    auto entry = [](void* p) -> void* {
+        linuxcrash::InstallThreadStack();  // Linux only: a stack overflow here still reaches the crash handler
+        std::unique_ptr<std::function<void()>> g(static_cast<std::function<void()>*>(p));
+        (*g)();
+        return nullptr;
+    };
+    int err = pthread_create(&th, &attr, entry, f);
+    if (err != 0) {
+        delete f;
+        LOGE("thread: pthread_create failed (%d)", err);
+    }
+    pthread_attr_destroy(&attr);
+    return err == 0;
+}
+#else
 void NameHostThread(const char* name) {
     wchar_t w[64];
     size_t i = 0;
@@ -88,7 +137,7 @@ void NameHostThread(const char* name) {
 }
 
 // recompiled code nests host frames as deep as the guest's calls, give it room
-void Spawn(std::function<void()> fn) {
+bool Spawn(std::function<void()> fn) {
     auto* f = new std::function<void()>(std::move(fn));
     auto entry = [](void* p) -> DWORD {
         std::unique_ptr<std::function<void()>> g(static_cast<std::function<void()>*>(p));
@@ -97,7 +146,9 @@ void Spawn(std::function<void()> fn) {
     };
     HANDLE h = ::CreateThread(nullptr, 64u << 20, entry, f, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     if (h) ::CloseHandle(h);
+    return true;  // unchanged: a failed CreateThread was never reported on Windows
 }
+#endif
 
 }  // namespace
 
@@ -128,9 +179,9 @@ ThreadRef CreateThread(uint32_t stack_size, uint32_t tls_size, uint32_t system_r
     return t;
 }
 
-void StartThread(ThreadRef t) {
+bool StartThread(ThreadRef t) {
     Register(t);
-    Spawn([t] {
+    bool started = Spawn([t] {
         t_current = t;
         char name[32];
         std::snprintf(name, sizeof(name), "guest %X", t->id);
@@ -159,6 +210,16 @@ void StartThread(ThreadRef t) {
         Unregister(t.get());
         t_current.reset();
     });
+    if (!started) {
+        // no thread will ever run the callback: take the guest thread out again and tell the caller
+        Unregister(t.get());
+        {
+            std::lock_guard<std::mutex> lock(g_start_lock);
+            g_start.erase(t.get());
+        }
+        DiscardGuestBlocks(*t);
+    }
+    return started;
 }
 
 void StartHostThread(const char* name, std::function<void(X86Context&)> fn) {
@@ -167,14 +228,18 @@ void StartHostThread(const char* name, std::function<void(X86Context&)> fn) {
     SetupGuestBlocks(*t, 0x20000, 0x100);
     Bind(t, t->ethread);
     std::string n = name;
-    Spawn([t, fn, n] {
+    if (!Spawn([t, fn, n] {
         t_current = t;
         NameHostThread(n.c_str());
         X86Context ctx;
         InitContext(*t, ctx);
         fn(ctx);
         t_current.reset();
-    });
+    }))
+    {
+        LOGE("thread: could not start host thread %s", n.c_str());
+        DiscardGuestBlocks(*t);
+    }
 }
 
 void ExitThread(uint32_t code) {
@@ -185,7 +250,11 @@ void ExitThread(uint32_t code) {
         Unregister(t);
     }
     t_current.reset();
+#ifdef _WIN32
     ::ExitThread(code);
+#else
+    pthread_exit(nullptr);
+#endif
 }
 
 void Resume(Thread& t) {

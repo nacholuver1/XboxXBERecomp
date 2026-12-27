@@ -17,6 +17,8 @@ namespace xr {
 // each eye's view, whatever the window's size: 16:9, as tall as the setting xr_eye_height says (read once, when first asked)
 uint32_t EyeHeight();
 uint32_t EyeWidth();
+// The headset's refresh rate while a session runs, 0 without one: the game is paced to it
+uint32_t DisplayHz();
 
 class Output {
 public:
@@ -35,6 +37,8 @@ public:
     // The set is written once game_fence reaches value: it becomes the newest pair.
     // frame: the index of the present this pair comes from (the game thread's NoteFramePresented told what it was drawn for)
     virtual void Commit(const Slot& slot, ID3D12Fence* game_fence, uint64_t value, uint64_t frame) = 0;
+    // the game could not finish what it was going to put into the slot: the slot is given back, the output ends
+    virtual void Abort(const Slot& slot) = 0;
     // false once the session ended or failed: drop the output and show 2D
     virtual bool Alive() const = 0;
     // the screen is put in front of the headset again, level with where it looks now

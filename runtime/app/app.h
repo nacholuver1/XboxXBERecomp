@@ -3,12 +3,9 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
-#include <utility>
 #include <vector>
 
-namespace input {
-struct Pad;
-}
+#include "app/game_info.h"
 
 // the host side: window, settings
 namespace app {
@@ -16,12 +13,24 @@ namespace app {
 enum class DisplayMode : uint32_t { Fullscreen, Borderless, Windowed };
 inline constexpr uint32_t kFpsCapRefresh = 1;  // fps_cap: the monitor's refresh rate
 
+// what draws the frame
+enum class Renderer : uint32_t { D3D11, D3D12, Vulkan };
+inline const char* RendererName(Renderer r) {
+    if (r == Renderer::D3D11) return "Direct3D 11";
+    return r == Renderer::Vulkan ? "Vulkan" : "Direct3D 12";
+}
+Renderer DefaultRenderer();  // Vulkan on Wine and Proton, Direct3D 12 where it runs, else Direct3D 11
+
 struct Settings {
+    std::string monitor;  // a Monitor::device, empty for the primary
     DisplayMode display_mode = DisplayMode::Borderless;
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
     uint32_t render_percent = 100;   // of the output height
     uint32_t fps_cap = 60;           // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
+    uint32_t colour_blind = 0;       // 0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia
     bool vsync = true;
+    bool hdr_output = false;         // HDR10 on a display with Windows HDR on
+    uint32_t msaa = 0;               // samples a pixel, 0 off
     uint32_t aniso = 0;              // 0 as the game asks
     bool fxaa = false;               // FXAA on the presented frame
     bool fsr = true;                 // a frame stretched up to the output: FSR 1 upscaling instead of bilinear
@@ -31,7 +40,9 @@ struct Settings {
     uint32_t stereo_convergence = 14;  // the distance that lies on the screen, in the title's units
     bool stereo_auto_convergence = true;  // brought closer while something nearer would stand out of the screen
     uint32_t stereo_hud_depth = 0;    // the HUD's depth: 0 on the screen, 100 at the horizon
+    int32_t stereo_crosshair_depth = -1;  // the crosshair's, the same way; -1 by the output (CrosshairDepth)
     bool stereo_swap_eyes = false;
+    bool leiasr_linear_weave = true;  // LeiaSR: the views woven in linear light, off as gamma encoded values
     uint32_t xr_screen_width = 320;   // OpenXR output: the floating screen's width, centimetres
     uint32_t xr_distance = 250;       // and its distance from the player, centimetres
     bool xr_head_look = false;        // OpenXR: the head turns the view of the world (experimental, off keeps the floating screen)
@@ -46,16 +57,26 @@ struct Settings {
     // the depth setting of the output in use: stereo::kOpenXR (6) has its own
     uint32_t& Separation() { return stereo_mode == 6 ? xr_separation : stereo_separation; }
     uint32_t Separation() const { return stereo_mode == 6 ? xr_separation : stereo_separation; }
+    // the crosshair's depth, 0 to 100, on the output in use. Left to the output: on the screen with stereo::kLeiaSR (5),
+    // whose eyes' pictures leak into each other, elsewhere at the horizon, where it is aimed. A headset's stays there
+    uint32_t CrosshairDepth() const {
+        if (stereo_mode == 6) return 100;
+        return stereo_crosshair_depth >= 0 ? uint32_t(stereo_crosshair_depth) : stereo_mode == 5 ? 0 : 100;
+    }
     bool original_aspect = false;    // 4:3 with bars at the sides on any output, the console told of a 4:3 TV
     bool fit_hud = true;             // wider than 4:3: 2D (HUD, menus) keeps its shape and 4:3 layout, centered
     bool upscale_videos = true;      // video frames and stills: bicubic and deinterlaced instead of bilinear
     bool ai_movies = true;           // movies/ai/<movie>.mp4 beside the exe drawn in place of the movie (gpu/movies.h)
+    Renderer renderer = DefaultRenderer();  // one that fails to start, or loses the GPU, gives way to the others
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
     bool ai_textures = false;        // images in textures\ai\ (made on the player's PC) too, below the player's own
+    bool sharp_text = false;         // the game's text redrawn sharp with a matching Windows font
     bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe
     uint32_t texture_dump_format = 0;  // 0 PNG, 1 DDS
     uint32_t language = 1;             // the console's language (XC_LANGUAGE): 1 English, 2 Japanese, 3 German,
                                        // 4 French, 5 Spanish, 6 Italian, 7 Korean, 8 Chinese (traditional)
+    bool async_shaders = true;         // draws wait for new shaders off the render thread, settings file only
+    bool pause_on_focus_loss = false;  // true: the game and its sound stop while the window is in the background
     uint32_t audio_output = 0;         // audio::kOutputAuto, Stereo, Surround or Mono
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
     std::string game_path;                 // the game: a disc image (.iso) or a folder with the xbe; empty: assets
@@ -76,6 +97,15 @@ struct Mode {
 };
 Mode Desktop();
 Mode Output();
+Mode CachedOutput();  // Output, cheap enough to ask every frame
+struct Monitor {
+    std::string device;  // \\.\DISPLAY1
+    int number;          // Windows' own number for it
+    Mode desktop;
+    bool primary;
+};
+std::vector<Monitor> Monitors();               // the connected ones in number order, never empty
+void* FindMonitor(const std::string& device);  // HMONITOR, the primary for empty or an unplugged one
 float RenderScale(uint32_t guest_height);
 // the output is 3:2 or wider: the console reports a widescreen TV and the frame is shown 16:9, else 4:3 as on a 4:3 TV
 bool Widescreen();
@@ -83,6 +113,8 @@ bool Widescreen();
 // (ultrawide monitors), so a game that widens its view to match fills the screen
 float PresentAspect();
 const char* StereoModeName(uint32_t mode);  // as the settings file has it
+// any thread: the shape the frame is shown at, GameInfo::frame_aspect, else the console's 16:9 or 4:3
+float FrameAspect();
 
 std::filesystem::path ExeDir();
 // the game in assets (game_files.cpp): its folder and this executable's xbe, from the extracted files or a disc
@@ -121,40 +153,8 @@ std::string TakeNote();  // a note posted since the last call, once; empty witho
 // held around ImGui: the window thread's messages and the renderer's frame
 std::recursive_mutex& UiLock();
 
-// what the game repo defines once
-struct Option {  // a setting in the settings file, flag or value
-    const char* key;
-    bool* flag;
-    uint32_t* value;
-};
-struct GameInfo {
-    const wchar_t* title;        // window and splash
-    const wchar_t* short_title;  // message boxes
-    const wchar_t* name;         // window classes, crash dumps, handover event
-    const char* log;             // log prefix
-    const char* settings;        // settings file beside the exe
-    const wchar_t* splash;       // .bmp or .png beside the exe
-    const wchar_t* missing;      // message when neither the game files nor a disc image are found
-    std::vector<std::pair<const char*, const char*>> images;  // xbe file name, executable name
-    std::vector<Option> options;
-    // the settings file's toml::table, for what options cannot hold
-    void (*load)(const void* table);
-    void (*save)(void* table);
-    void (*init)();                // after the settings load, before the window and boot
-    void (*loaded)();              // image in memory, before its entry runs
-    void (*window)(void* hwnd);    // the game window is up, before boot
-    // window thread, each message after ImGui's; true returns result instead of the host's handling
-    bool (*message)(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result);
-    void (*ui)(double fps);        // each frame inside the ImGui frame, UiLock held
-    void (*pad)(int port, input::Pad& pad);  // a polled pad before the game gets it
-    void (*rumble)(int port, uint16_t& left, uint16_t& right);
-    // xbe file name, SHA-1: other releases the executable runs, each from its own [xbe] named config
-    std::vector<std::pair<const char*, const char*>> releases;
-    const char* version = nullptr;  // the release, in the log's first line
-};
-extern const GameInfo kGame;
-
 // sleeps out the rest of the frame for the fps cap
 void Pace();
+void WaitForFocus();  // the title's thread, before a present: pause_on_focus_loss
 
 }  // namespace app

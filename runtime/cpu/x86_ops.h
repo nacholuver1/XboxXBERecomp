@@ -23,7 +23,22 @@ typedef double __attribute__((aligned(1), may_alias)) x86_f64u;
 
 // The recompiled code is built on the player's PC into a DLL beside the executable (app/game_code.cpp). The executable
 // exports the runtime and its overrides, which the DLL imports; a function with no override links to its body.
-#ifdef X86_GAME_CODE
+#ifdef __APPLE__
+// macOS: Mach-O has no alias attribute, so a weak function that jumps to the body stands for the /alternatename. Calls
+// must go through the symbol (never be inlined from this file's weak copy), which weak linkage guarantees.
+#define X86_HOST_API
+#define X86_HOST_EXPORT
+#define X86_WEAK_FUNC(name, impl) \
+    extern "C" __attribute__((weak, noinline)) void name(X86Context& __restrict ctx, uint8_t* base) { \
+        __attribute__((musttail)) return impl(ctx, base); \
+    }
+#elif !defined(_WIN32)
+// Linux: the recompiled code links into the executable, a weak alias stands where the Windows build has an
+// /alternatename, so a hook's strong definition replaces the recompiled function
+#define X86_HOST_API
+#define X86_HOST_EXPORT
+#define X86_WEAK_FUNC(name, impl) extern "C" void name(X86Context& __restrict ctx, uint8_t* base) __attribute__((weak, alias(#impl)));
+#elif defined(X86_GAME_CODE)
 #define X86_HOST_API __declspec(dllimport)
 #define X86_HOST_EXPORT
 #define X86_WEAK_FUNC(name, impl) __pragma(comment(linker, "/alternatename:" #name "=" #impl))
@@ -73,6 +88,8 @@ X86_HOST_API void x86_resume_in(X86Context& ctx, uint8_t* base, X86Resume r, uin
 X86_HOST_API void x86_kernel(X86Context& ctx, uint8_t* base, uint32_t ordinal);
 [[noreturn]] X86_HOST_API void x86_trap(X86Context& ctx, uint32_t va, const char* what);
 X86_HOST_API void x86_priv(X86Context& ctx, uint32_t va, const char* what);
+// int 0x2D, the kernel's debug service: eax 1 prints the ANSI_STRING at ecx
+X86_HOST_API void x86_debug_service(X86Context& ctx);
 // ret 0 on entry, returns the return address
 X86_HOST_API uint32_t x86_trace(X86Context& ctx, uint32_t va, uint32_t ret);
 X86_HOST_API uint64_t x86_rdtsc();

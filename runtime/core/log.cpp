@@ -28,7 +28,12 @@ static FILE* g_file = nullptr;
 static std::string g_path;
 static auto g_start = std::chrono::steady_clock::now();
 
-constexpr int kKeep = 30;          // debug: runs kept
+#ifndef _WIN32
+#include <strings.h>
+#define _strnicmp strncasecmp
+#endif
+
+constexpr int kKeep = 30;         // debug: runs kept
 constexpr int kKeepReleases = 3;   // release: earlier sessions kept
 
 // <drive>:\Users\<name>\ and, under Wine/Proton, <drive>:\home\<name>\ (either slash, any case) get <user> for the
@@ -50,6 +55,29 @@ static std::string NoUserName(std::string text) {
         }
         if (end > name) text.replace(name, end - name, "<user>");
     }
+#ifndef _WIN32
+    // a native Linux (or macOS) path: /home/<name>/ and /Users/<name>/ where a word starts (not inside another path)
+    for (const char* base : {"/home/", "/Users/"}) {
+        const size_t blen = strlen(base);
+        for (size_t at = 0; (at = text.find(base, at)) != std::string::npos;) {
+            at += blen;
+            if (at - blen > 0 && !strchr(" \t\"'=,(:;[", text[at - blen - 1]) &&
+                !(at - blen >= 6 && text.compare(at - blen - 6, 6, "<user>") == 0))  // a name that swallowed its trailing space
+                continue;
+            // the name runs to the next '/' (spaces and quotes belong to it: O'Neil, Jo Smith); with no '/', to the end of
+            // the text, less closing quotes or brackets
+            size_t name = at, end = text.find('/', name);
+            if (end == std::string::npos) {
+                end = text.size();
+                while (end > name && strchr("'\")],;", text[end - 1])) end--;
+            }
+            if (end > name) {
+                text.replace(name, end - name, "<user>");
+                at = name + 6;  // on, at the '/' that ended the name: a second /home/<name> later in the line is masked too
+            }
+        }
+    }
+#endif
     return text;
 }
 

@@ -1,5 +1,6 @@
-// The game in assets: its files, or a disc image (.iso) with this executable's xbe on it. The xbe must be the one
-// this executable was recompiled from; another release's would run its own data under this code.
+// The game in its folder, assets unless the config's [xbe] path names another: its files, or a disc image (.iso) with
+// this executable's xbe on it. The xbe must be the one this executable was recompiled from; another release's would run
+// its own data under this code.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -28,12 +29,12 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// assets beside the exe or in any folder above it (the build output)
+// the game folder beside the exe or in any folder above it (the build output)
 fs::path FindAssets() {
     auto dir = ExeDir();
     std::error_code ec;
     for (int i = 0; i < 6; i++) {
-        if (fs::is_directory(dir / "assets", ec)) return dir / "assets";
+        if (fs::is_directory(dir / IMAGE_ASSETS, ec)) return dir / IMAGE_ASSETS;
         if (!dir.has_parent_path() || dir.parent_path() == dir) break;
         dir = dir.parent_path();
     }
@@ -48,8 +49,32 @@ bool Runs(const std::string& sha) {
     return false;
 }
 
+#ifndef _WIN32
+// ASCII lower case of a native (byte) string; nothing here can throw on non-ASCII names
+std::string LowerAscii(std::string s) {
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z') c = char(c + 32);
+    return s;
+}
+
+// Linux file systems are case sensitive, a dump may hold DEFAULT.XBE: find the file whatever its case
+fs::path FindIgnoringCase(const fs::path& path) {
+    std::error_code ec;
+    if (fs::exists(path, ec)) return path;
+    fs::path dir = path.parent_path();
+    std::string want = LowerAscii(path.filename().native());
+    for (auto& e : fs::directory_iterator(dir.empty() ? fs::path(".") : dir, ec))
+        if (LowerAscii(e.path().filename().native()) == want) return e.path();
+    return path;
+}
+#endif
+
 bool ReadHostFile(const fs::path& path, std::vector<uint8_t>& out) {
+#ifdef _WIN32
     std::ifstream f(path, std::ios::binary);
+#else
+    std::ifstream f(FindIgnoringCase(path), std::ios::binary);
+#endif
     if (!f) return false;
     out.assign(std::istreambuf_iterator<char>(f), {});
     return true;
@@ -74,9 +99,13 @@ std::string Sha1(const std::vector<uint8_t>& data) {
 namespace {
 
 bool IsIso(const fs::path& p) {
+#ifdef _WIN32
     std::wstring ext = p.extension().wstring();
     std::transform(ext.begin(), ext.end(), ext.begin(), [](wchar_t c) { return wchar_t(std::towlower(c)); });
     return ext == L".iso";
+#else
+    return LowerAscii(p.extension().native()) == ".iso";  // native bytes: a non-ASCII extension cannot throw
+#endif
 }
 
 // the folder the game's files are read from and the disc images to try, in order: game_path when set (an image
@@ -115,7 +144,11 @@ GameProbe ProbeGame(const fs::path& path) {
         kernel::Disc disc;
         std::string error;
         found = disc.Open(path, error) && disc.Load(IMAGE_XBE, xbe);
+#ifdef _WIN32
     } else if (path.filename() == IMAGE_XBE) {
+#else
+    } else if (LowerAscii(path.filename().native()) == LowerAscii(IMAGE_XBE)) {
+#endif
         found = ReadHostFile(path, xbe);
     }
     if (!found) return GameProbe::Missing;

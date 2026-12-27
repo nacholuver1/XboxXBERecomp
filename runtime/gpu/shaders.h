@@ -14,18 +14,31 @@ struct TexInfo {
     uint8_t kind = kTexNone;
     uint8_t rect = 0;    // linear texture, coordinates in texels
     uint8_t shadow = 0;  // depth texture: 1 D24, 2 D16
-    uint8_t flags = 0;   // kTexWide, kTexTarget; bits 0 and 1 are a backend extension's
+    uint8_t flags = 0;   // kTexWide, kTexTarget, kTexSign; bits 0 and 1 are a backend extension's
+    uint8_t flags2 = 0;  // kTexUpscale, kTexBumpBase (D3D12 only), kTexBorder* (Vulkan only; a TexInfo is compared bytewise, keep it free of padding)
 };
 enum : uint8_t {
     kTexWide = 4,    // an upscaled target shrunk by the pass: each tap averaged over console texels
     kTexTarget = 8,  // a render target, read where the console's pixel offset puts it (DrawConstants::rtshift)
-    kTexUpscale = 16,  // a large linear image magnified on screen (video frames, stills): upscale() instead of a tap
-    kTexBumpBase = 32,  // the game's own 8 bit texels, bilinear min and mag, no bias: a bump env stage decodes du dv per texel (sbumpt)
+    kTexSign = 16,   // times TextureDesc::sign, bits 4 to 7
+};
+// TexInfo::flags2, ours (flags has no free bit left: 4 to 7 are kTexSign)
+enum : uint8_t {
+    kTexUpscale = 1,  // a large linear image magnified on screen (video frames, stills): upscale() instead of a tap
+    kTexBumpBase = 2,  // the game's own 8 bit texels, bilinear min and mag, no bias: a bump env stage decodes du dv per texel (sbumpt)
+    // the device's samplers lack the stage's border colour (Metal has three): the sampler's is transparent black and
+    // bordertap() adds the colour, passed in DrawConstants::spread
+    kTexBorderU = 4,
+    kTexBorderV = 8,
+    kTexBorderMinPoint = 16,  // the filters the stage's sampler uses
+    kTexBorderMagPoint = 32,
+    kTexBorderMipLinear = 64,
+    kTexBorder = kTexBorderU | kTexBorderV,
 };
 
 struct PixelKey {
     uint32_t programmable = 0;
-    // combiners, straight from D3DPIXELSHADERDEF
+    // combiners, D3DPIXELSHADERDEF words as the registers hold them
     uint32_t count = 0, rgb_in[8] = {}, rgb_out[8] = {}, a_in[8] = {}, a_out[8] = {}, final_abcd = 0, final_efg = 0;
     uint32_t tex_modes = 0, dot_mapping = 0, input_texture = 0, compare_mode = 0;
     // fixed function stages: colorop, arg1, arg2, arg0, alphaop, arg1, arg2, arg0, result
@@ -36,7 +49,7 @@ struct PixelKey {
     uint32_t proj = 0;       // fixed function: bit per stage sampled at coordinates divided by w
     uint32_t quad = 0;       // a screen quad: QuadHlsl
     uint32_t alphatest = 0;  // alpha test on: only then may the shader discard, which turns off early depth tests
-    uint32_t colorsign = 0;  // D3DTSS_COLORSIGN per stage, 4 bits each: A R G B signed (the top nibble of the state)
+    uint32_t variant = 0;    // ShaderHooks::PixelVariant
     bool operator==(const PixelKey& o) const;
 };
 
@@ -49,20 +62,29 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]);
 std::string VertexProgramHlsl(const std::vector<uint32_t>& program, uint16_t regs, uint64_t decode = 0);
 // the program reads c-37, the viewport offset that carries the XDK's half pixel screen space offset
 bool ReadsViewportOffset(const std::vector<uint32_t>& program);
+// true when the bound vertex program computes a texture coordinate, false when it only copies input registers to them
+bool ProgramMovesTexcoords(const State& s);
 // fixed function vertex state a shader is built for
 struct FixedKey {
     uint32_t light = 0;    // bit 0 lighting, 1 specular, 2 local viewer, 3 normalize, then D3DMCS 2 bits each from bit 8:
                            // diffuse, specular, ambient, emissive (material when the vertex lacks that colour)
     uint32_t types = 0;    // D3DLIGHTTYPE per light, 2 bits each, 0 off
+    uint32_t screen = 0;   // positions as programs on GetProjectionViewportMatrix compute them, so EQUAL passes match
     uint32_t tex[4] = {};  // per stage: coordinate set, texgen at bit 4, D3DTTFF count at bit 8, projected bit 11, set size at bit 12
 };
 FixedKey MakeFixedKey(const State& s);
+bool ScreenPositions(const State& s);  // FixedKey::screen
 std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode = 0, const FixedKey& f = {});
 std::string PixelHlsl(const PixelKey& k);
-// a screen quad's vertex or pixel shader: texture coordinates as the quad was drawn, before its far edges were pulled out
+// a screen quad's vertex or pixel shader: texture coordinates as the quad was drawn, before its far edges were pulled
+// out, and no further out than the console's first and last pixel centres across it
 std::string QuadHlsl(std::string s);
+std::string QuadHlsl(std::string s, const PixelKey* k);  // k: a pixel shader's key, null for a vertex shader
 // depth stored reversed (1 at the near clip, 0 at the far one) from DrawConstants::zparams, for a vertex shader
 std::string ReversedDepthHlsl(std::string s);
+// a program that writes screen positions itself: the offset the console's library adds taken back out, so they land
+// where fixed function and c-37 programs do
+std::string UnoffsetHlsl(std::string s);
 // the geometry shader that draws a point as its console pixel
 std::string PointHlsl();
 
@@ -81,6 +103,11 @@ struct ShaderHooks {
     virtual std::string Fetched(const TexInfo&, int) const { return {}; }
     // outc to the target, after the alpha test
     virtual std::string Output() const;
+    // which version of its shaders a draw takes, 0 the console's; Vertex and Pixel write the others from its HLSL
+    virtual uint32_t VertexVariant(const State&) const { return 0; }
+    virtual uint32_t PixelVariant(const State&) const { return 0; }
+    virtual std::string Vertex(std::string hlsl, uint32_t /*variant*/) const { return hlsl; }
+    virtual std::string Pixel(std::string hlsl, uint32_t /*variant*/) const { return hlsl; }
 };
 inline const ShaderHooks* g_shader_hooks = nullptr;
 inline bool g_reversed_depth = false;  // the renderer stores depth reversed: shadow compares turn r with it
@@ -98,7 +125,7 @@ struct DrawConstants {
     float bumpl[4][4];  // scale offset
     float wvp[16];      // fixed function
     float ext[4];       // a backend extension's, declared by ShaderHooks::Constants
-    float spread[4][4]; // kTexWide: tap step in uv, taps per axis
+    float spread[4][4]; // kTexWide: tap step in uv, taps per axis; kTexBorder: the border colour
     // fixed function, lit in view space
     float wv[16];
     float wvn[16];       // normals: inverse transpose of wv
@@ -107,11 +134,15 @@ struct DrawConstants {
     float amb[4];        // D3DRS_AMBIENT
     float lt[8][7][4];   // per light: diffuse, specular, ambient, position range, direction falloff, attenuation, cos theta/2 phi/2
     float rtshift[4];    // per kTexTarget stage: host pixels its reads move along x and y, negative up and left
-    float zparams[4];    // ReversedDepthHlsl: a w buffer's scale (0 for a z buffer), its far w, the polygon offset
-    float hud[4];        // pretransformed x scale and offset: 2D drawn for 4:3 keeps its shape on a wider output
+    float zparams[4];    // ReversedDepthHlsl: a w buffer's scale (0 for a z buffer), its far w, the polygon offset, an EQUAL pass's nudge
+    float hud[4] = {1, 0, 1, 0};  // pretransformed x scale and offset (identity unless set): 2D drawn for 4:3 keeps its shape on a wider output
     // stereoscopic 3D, the eye's move along clip x: a perspective vertex by x times its w plus y, a 2D one (w 1, or
     // any with w set) by z; all 0 for a single view
     float stereo[4];
+    // State::attr; a renderer that does not fill it draws with the start values
+    std::array<std::array<float, 4>, 16> attr = UnsetAttributes();
+    // QuadHlsl: a quad's position inputs, least x and y then greatest; all 0 holds no read
+    float quad[4] = {};
 };
 
 }  // namespace gpu

@@ -12,18 +12,22 @@
 #include <algorithm>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <cwchar>
 #include <thread>
 
 #include <imgui.h>
 #include <backends/imgui_impl_win32.h>
 
+#include "gpu/xr.h"
 #include "app/app.h"
 #include "core/input.h"
 #include "core/log.h"
 #include "gpu/backend.h"
+#include "gpu/capture.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
+#include "xdk/sound_capture.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -34,6 +38,7 @@ namespace {
 HWND g_hwnd = nullptr;
 constexpr UINT kApplyDisplay = WM_APP + 1, kOpenWindow = WM_APP + 2;
 bool g_mode_changed = false;
+std::string g_monitor;  // the monitor setting the window was last placed by
 bool g_apply_posted = false;  // a display apply is waiting in the queue or running
 
 // crash dump in CrashDumps beside the exe
@@ -69,25 +74,51 @@ LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
 }
 
 void DumpThreads() {
-    gpu::g_capture = true;
-    for (auto& t : kernel::Threads())
-        if (t->ctx) {
-            LOGI("thread %X", t->id);
-            kernel::LogGuestStack(*t->ctx, 32);
-        }
+    // still set from the last F3: the title presents nothing, so no frame will take its state
+    if (gpu::g_capture.exchange(true)) kernel::WriteState(gpu::CaptureFolder("hang_"));
+    for (auto& t : kernel::Threads()) {
+        if (!t->ctx) continue;
+        LOGR("thread %X", t->id);
+        kernel::LogGuestStack(*t->ctx, 32);
+    }
+}
+
+MONITORINFOEXW WindowMonitorInfo() {
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi);
+    return mi;
+}
+
+RECT MonitorRect(const std::string& device) {
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(static_cast<HMONITOR>(FindMonitor(device)), &mi);
+    return mi.rcMonitor;
+}
+
+// only when the setting changed, so a window dragged to another monitor stays there
+void FollowMonitorSetting() {
+    std::string monitor;
+    {
+        std::lock_guard lock(UiLock());
+        monitor = Get().monitor;
+    }
+    if (monitor == g_monitor) return;
+    g_monitor = monitor;
+    RECT r = MonitorRect(monitor);
+    SetWindowPos(g_hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 // window thread only
 void ApplyNow() {
     const Settings& s = Get();
-    HMONITOR mon = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFOEXW mi{};
-    mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(mon, &mi);
     if (g_mode_changed) {
-        ChangeDisplaySettingsExW(mi.szDevice, nullptr, nullptr, 0, nullptr);
+        ChangeDisplaySettingsExW(WindowMonitorInfo().szDevice, nullptr, nullptr, 0, nullptr);
         g_mode_changed = false;
     }
+    FollowMonitorSetting();
+    MONITORINFOEXW mi = WindowMonitorInfo();
     Mode out = Output();
     LONG_PTR visible = IsWindowVisible(g_hwnd) ? WS_VISIBLE : 0;  // a window held back for a splash or handover stays so
     DEVMODEW desktop{};
@@ -102,7 +133,7 @@ void ApplyNow() {
         dm.dmPelsHeight = s.height;
         dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
         g_mode_changed = ChangeDisplaySettingsExW(mi.szDevice, &dm, nullptr, CDS_FULLSCREEN, nullptr) == DISP_CHANGE_SUCCESSFUL;
-        GetMonitorInfoW(mon, &mi);
+        mi = WindowMonitorInfo();
     }
     if (s.display_mode == DisplayMode::Windowed) {
         RECT r{0, 0, LONG(out.width), LONG(out.height)};
@@ -127,18 +158,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (intptr_t result = 0; kGame.message && kGame.message(hwnd, msg, wp, lp, &result)) return result;
     switch (msg) {
         case WM_KEYDOWN:
+            if (HIWORD(lp) & KF_REPEAT) return 0;
             if (wp == VK_F3) DumpThreads();
             if (wp == VK_F12 && !(lp & (1 << 30))) gpu::g_screenshot = true;  // first press, not the auto-repeat
+            if (wp == VK_F4 && dsound::g_toggle_capture) dsound::g_toggle_capture();
             return 0;
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE) {
                 // a changed display mode steps aside for the desktop, minimized, and comes back on return; not while
                 // handing over to the next instance, which runs in the same mode
                 if (g_mode_changed && !kernel::g_relaunching) {
-                    MONITORINFOEXW mi{};
-                    mi.cbSize = sizeof(mi);
-                    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi);
-                    ChangeDisplaySettingsExW(mi.szDevice, nullptr, nullptr, 0, nullptr);
+                    ChangeDisplaySettingsExW(WindowMonitorInfo().szDevice, nullptr, nullptr, 0, nullptr);
                     g_mode_changed = false;
                     ShowWindow(hwnd, SW_MINIMIZE);
                 }
@@ -225,6 +255,10 @@ void Pace() {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
     uint32_t cap = Get().fps_cap;
+    // with a headset the game draws no faster than it shows: what is over only takes the GPU from the headset's runtime.
+    // "The monitor's refresh" means the headset's then
+    const uint32_t hz = xr::DisplayHz();
+    if (hz && (!cap || cap == kFpsCapRefresh || cap > hz)) cap = hz;
     if (cap == kFpsCapRefresh) cap = RefreshRate();
     auto now = clock::now();
     if (!cap) {
@@ -240,6 +274,35 @@ void Pace() {
 
 }  // namespace app
 
+namespace {
+
+// on the setting's monitor; relaunched, where the previous instance's window was (kernel::Relaunch)
+RECT StartRect() {
+    RECT r = app::MonitorRect(app::Get().monitor);
+    RECT from{};
+    const wchar_t* p = std::wcsstr(GetCommandLineW(), L" --window ");
+    if (p && swscanf(p + 10, L"%ld,%ld,%ld,%ld", &from.left, &from.top, &from.right, &from.bottom) == 4) r = from;
+    return r;
+}
+
+// a sound capture dropped on the executable, empty for a normal start
+std::filesystem::path DroppedCapture() {
+    std::filesystem::path file;
+    if (__argc == 2) file = __wargv[1];
+    return file.extension() == dsound::kCaptureExtension ? file : std::filesystem::path();
+}
+
+int MixDropped(const std::filesystem::path& capture, const app::GameFiles& game) {
+    std::filesystem::path mix;
+    if (dsound::g_remix) mix = dsound::g_remix(capture, game.xbe);
+    std::wstring text = L"The sound capture could not be mixed.";
+    if (!mix.empty()) text = L"Saved " + mix.wstring();
+    MessageBoxW(nullptr, text.c_str(), app::kGame.short_title, MB_OK);
+    return mix.empty();
+}
+
+}  // namespace
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     SetUnhandledExceptionFilter(app::WriteCrashDump);
     std::signal(SIGABRT, [](int) { app::WriteCrashDump(nullptr); });
@@ -252,16 +315,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     // a setup step the game runs without a window (RecompLauncher's --prepare, a game's own tool flags) may run
     // beside the game: its own log, so it neither rotates nor truncates the game's
     const wchar_t* cmd = GetCommandLineW();
-    if (std::wcsstr(cmd, L"--prepare") || std::wcsstr(cmd, L"--ai-movies") || std::wcsstr(cmd, L"--ai-textures"))
+    if (std::wcsstr(cmd, L"--prepare") || std::wcsstr(cmd, L"--ai-movies") || std::wcsstr(cmd, L"--ai-textures") ||
+        std::wcsstr(cmd, L"--import-dlc"))
         log += "-setup";
-    logx::Init((app::ExeDir() / "logs").string(), log, relaunched);
+    std::filesystem::path capture = DroppedCapture();
+    logx::Init((app::ExeDir() / "logs").string(), log, relaunched || !capture.empty());
     app::Load();
     if (app::kGame.init) app::kGame.init();
     if (relaunched && !logx::kVerbose) LOGR("Relaunched: %s", IMAGE_XBE);
-    else app::LogSystem();
+    else if (capture.empty()) app::LogSystem();
 
     app::GameFiles game;
     if (!app::FindGame(game)) return 1;
+    if (!capture.empty()) return MixDropped(capture, game);
+    if (app::kGame.program) app::kGame.program(game.xbe);
     if (!app::PrepareGameCode(game)) return 1;
 
     bool splash = app::OpenSplash(), handover = app::StartHandover();
@@ -274,8 +341,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
     wc.lpszClassName = app::kGame.name;
     RegisterClassExW(&wc);
-    app::g_hwnd = CreateWindowExW(0, wc.lpszClassName, app::kGame.title, WS_POPUP, 0, 0, 1280, 720,
-                                  nullptr, nullptr, inst, nullptr);
+    app::g_monitor = app::Get().monitor;
+    RECT start = StartRect();
+    app::g_hwnd = CreateWindowExW(0, wc.lpszClassName, app::kGame.title, WS_POPUP, start.left, start.top,
+                                  start.right - start.left, start.bottom - start.top, nullptr, nullptr, inst, nullptr);
     // behind a splash the window stays hidden until the game's first frame; handed over, it is set up hidden
     if (handover) {
         app::ApplyNow();
@@ -307,6 +376,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (dsound::g_capture) dsound::g_toggle_capture();
     if (app::g_mode_changed) ChangeDisplaySettingsW(nullptr, 0);
     logx::Flush();
     kernel::Shutdown(0);

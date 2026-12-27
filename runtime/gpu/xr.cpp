@@ -35,6 +35,13 @@ using Microsoft::WRL::ComPtr;
 
 namespace xr {
 
+namespace {
+// the rate the runtime predicts, less its halved ones: while it runs an app at half rate it may predict the doubled period
+std::atomic<uint32_t> g_display_hz{0};
+}  // namespace
+
+uint32_t DisplayHz() { return g_display_hz; }
+
 uint32_t EyeHeight() {
     static const uint32_t h = std::clamp(app::Get().xr_eye_height, 720u, 2160u) / 2 * 2;
     return h;
@@ -101,20 +108,32 @@ struct WorldSample {
     float tan_x = 1, tan_y = 1;
     XrFovf fov[2] = {};  // what the runtime says each eye sees: the pictures are made for it
     float move = 0;  // the renderer's off-axis shear, clip units per eye, as it was when the camera was built (0 in a test)
+    int64_t target = 0;   // the display time the head was predicted for (diagnostics: how far the pose lead was off)
+    double made_ms = 0;   // steady clock, milliseconds, when the head was sampled (diagnostics: how old the picture's pose is)
 };
 
 class Impl;
 std::mutex g_mu;  // guards g_active and g_exiting; held while StopForExit closes the session
 Impl* g_active = nullptr;
 bool g_exiting = false;
+int g_busy = 0;  // sessions being created or destroyed right now
+
+struct Busy {  // a lifecycle operation that StopForExit must not overtake
+    Busy() { std::lock_guard lock(g_mu); g_busy++; }
+    ~Busy() { std::lock_guard lock(g_mu); g_busy--; }
+};
 
 class Impl final : public Output {
 public:
     ~Impl() override {
+        // a cleanup that StopForExit gave up on still uses this object, and the process exits right after it: stay
+        if (abandoned_) Sleep(INFINITE);
+        Busy busy;  // StopForExit waits until this session is gone
         {
             std::lock_guard lock(g_mu);  // waits for a StopForExit that is using this object
             if (g_active == this) g_active = nullptr;
         }
+        if (abandoned_) Sleep(INFINITE);  // set by a StopForExit that held g_mu while this waited for it
         Shutdown();
     }
 
@@ -123,6 +142,7 @@ public:
     bool Acquire(Slot& slot) override {
         if (!Alive()) return false;
         std::lock_guard lock(mu_);
+        if (kept_) return false;  // the resources were given up (see Shutdown)
         // keep the newest picture and the newest finished one: the headset thread may need either
         int keep = -1;
         for (int i = 0; i < kSets; i++)
@@ -157,7 +177,7 @@ public:
         latest_ = slot.set;
     }
 
-    // the game is about to relaunch: end the session with a bound on the wait, then the process exits whatever happens
+    // the game is about to relaunch: end the session within a bound (the process exits right after, whatever happens)
     void CloseBounded() {
         quit_ = true;
         for (int i = 0; i < 300 && !loop_done_; i++) Sleep(10);
@@ -165,7 +185,27 @@ public:
             LOGW("xr: the headset thread did not stop in time");
             return;
         }
-        Shutdown();
+        std::atomic<bool>* done = new std::atomic<bool>(false);  // outlives this call if the cleanup hangs
+        std::thread cleanup([this, done] {
+            Shutdown();
+            *done = true;
+        });
+        for (int i = 0; i < 300 && !*done; i++) Sleep(10);
+        if (*done) {
+            cleanup.detach();  // not joined (teardown could block past the limit); done is left allocated for it
+            LOGR("xr: headset closed for a relaunch%s", kept_ ? " (its buffers were kept)" : "");
+        } else {
+            LOGW("xr: the headset's cleanup did not finish in time");
+            abandoned_ = true;  // the destructor must not run under the detached thread
+            cleanup.detach();
+        }
+    }
+
+    // a game-side failure while a set was handed out: the set is given back, the output is finished
+    void Abort(const Slot& slot) override {
+        std::lock_guard lock(mu_);
+        if (slot.set >= 0) sets_[slot.set].writing = false;
+        failed_ = true;
     }
 
     bool Alive() const override { return running_.load() && !failed_.load(); }
@@ -173,10 +213,18 @@ public:
         recenter_ = true;
         head_recenter_ = true;
     }
-    bool SampleHead(float r[3][3], float* tan_x, float* tan_y);
+    bool SampleHead(float r[3][3], float* tan_x, float* tan_y) {
+        held_flag_ = false;
+        bool ok = SampleHeadInner(r, tan_x, tan_y);
+        (ok ? (held_flag_ ? head_held_ : head_ok_) : head_fail_).fetch_add(1, std::memory_order_relaxed);
+        return ok;
+    }
+    bool SampleHeadInner(float r[3][3], float* tan_x, float* tan_y);
     void FramePresented(uint64_t n) {
         std::lock_guard lock(mu_);
         WorldSample w = pending_.fresh ? pending_.s : WorldSample{};
+        if (pending_.fresh) NoteSpread();
+        pending_.n = 0;
         w.seq = n + 1;
         ring_[n % kRing] = w;
         pending_.fresh = false;
@@ -238,14 +286,79 @@ private:
     Set sets_[kSets];
     int latest_ = -1, reading_ = -1;
     uint64_t published_ = 0, submitted_ = 0, frames_ = 0, not_ready_ = 0, displayed_seq_ = 0;
+    // head-look diagnostics (log only). Game thread: samples that worked / held the last pose (tracking blink) / failed (the
+    // picture is then drawn without the head). Headset thread: for each world picture shown, the pose's age and how far its
+    // predicted display time was from the frame's own
+    std::atomic<uint64_t> head_ok_{0}, head_held_{0}, head_fail_{0};
+    bool held_flag_ = false;  // game thread only
+    // a head reading belongs to the session it was taken in: the generation moves on when a session starts or stops
+    std::atomic<uint32_t> session_gen_{0};
+    uint32_t head_gen_ = 0;  // game thread: the generation of the cached reading
+    uint64_t diag_n_ = 0, diag_flat_ = 0;
+    double diag_age_sum_ = 0, diag_age_max_ = 0, diag_lead_sum_ = 0, diag_lead_abs_max_ = 0;
     bool have_picture_ = false;  // both swapchains hold a released picture the compositor can show again
 
     // head look: the newest sample of the game thread, per present, and the yaw the player recentred at
     static constexpr uint64_t kRing = 16;
+    static constexpr uint32_t kSpread = 128;
     struct {
         WorldSample s;
         bool fresh = false;
+        bool held = false;  // this frame's reading is the held one (tracking blink)
+        // diagnostics: this frame's head samples (the latest kSpread of them), to compare with the one the headset is told
+        uint32_t n = 0;
+        float q[kSpread][4] = {};
+        int64_t t[kSpread] = {};
     } pending_;
+    // diagnostics, under mu_, over the 5 s log window. spread: the largest angle between any head sample of a picture and
+    // the submitted (last) one. speed: the head's turn between two submitted samples. "fast" = above 50 degrees a second
+    struct {
+        uint64_t frames = 0, samples = 0, fast = 0;
+        uint32_t times_max = 0, samples_max = 0;
+        double spread_max = 0, fast_spread_sum = 0, fast_spread_max = 0, speed_max = 0;
+    } spread_;
+    float prev_q_[4] = {};
+    int64_t prev_t_ = 0;
+    double speed_ = 0;
+    static double Degrees(const float* a, const float* b) {  // of the turn from a to b: atan2 keeps small angles
+        const double ax = a[0], ay = a[1], az = a[2], aw = a[3], bx = b[0], by = b[1], bz = b[2], bw = b[3];
+        const double w = aw * bw + ax * bx + ay * by + az * bz;  // conj(a) * b
+        const double x = aw * bx - ax * bw - ay * bz + az * by;
+        const double y = aw * by + ax * bz - ay * bw - az * bx;
+        const double z = aw * bz - ax * by + ay * bx - az * bw;
+        return 2 * std::atan2(std::sqrt(x * x + y * y + z * z), std::fabs(w)) * 57.29577951;
+    }
+    void NoteSpread() {  // mu_ held
+        const uint32_t n = std::min(pending_.n, kSpread);
+        if (!n) return;  // only held samples: nothing new to compare
+        double spread = 0;
+        uint32_t times = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            spread = std::max(spread, Degrees(pending_.q[i], pending_.s.q[0]));
+            bool seen = false;
+            for (uint32_t j = 0; j < i; j++) seen |= pending_.t[j] == pending_.t[i];
+            times += !seen;
+        }
+        // speed over the predicted display times, which is what the poses are of (pictures with the same one keep the last)
+        const int64_t dt = pending_.s.target - prev_t_;  // nanoseconds
+        if (dt != 0) {
+            speed_ = prev_t_ && dt > 0 && dt < 200000000 ? Degrees(prev_q_, pending_.s.q[0]) * 1e9 / double(dt) : 0.0;
+            prev_t_ = pending_.s.target;
+        }
+        std::memcpy(prev_q_, pending_.s.q[0], sizeof(prev_q_));  // always the latest submitted pose
+        const double speed = speed_;
+        spread_.frames++;
+        spread_.samples += pending_.n;
+        spread_.samples_max = std::max(spread_.samples_max, pending_.n);
+        spread_.times_max = std::max(spread_.times_max, times);
+        spread_.spread_max = std::max(spread_.spread_max, spread);
+        spread_.speed_max = std::max(spread_.speed_max, speed);
+        if (speed > 50) {
+            spread_.fast++;
+            spread_.fast_spread_sum += spread;
+            spread_.fast_spread_max = std::max(spread_.fast_spread_max, spread);
+        }
+    }
     WorldSample ring_[kRing];
     WorldSample shown_;  // of the picture the headset shows now
     std::atomic<int64_t> next_time_{0};  // the next display time the headset thread saw, for the pose the game reads
@@ -267,6 +380,9 @@ private:
     std::atomic<bool> quit_{false}, running_{false}, failed_{false}, loop_done_{false};
     std::mutex shutdown_mu_;
     bool down_ = false;
+    std::atomic<bool> abandoned_{false};  // a detached cleanup thread still uses this object
+    bool kept_ = false;       // under mu_: the mailbox was leaked on purpose, nothing is handed out any more
+    bool untracked_ = false;  // a copy was queued without a fence behind it: nothing may be destroyed
 };
 
 std::string Str(const char* s) { return s ? s : ""; }
@@ -362,8 +478,11 @@ bool Impl::Start(ID3D12Device* device, std::string& error) {
         error = "VR: Direct3D 12 objects for the headset could not be made";
         return false;
     }
-    list_->Close();
     xr_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (FAILED(list_->Close()) || !xr_event_) {
+        error = "VR: Direct3D 12 objects for the headset could not be made";
+        return false;
+    }
 
     XrGraphicsBindingD3D12KHR gb{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
     gb.device = dev_.Get();
@@ -410,6 +529,10 @@ bool Impl::Start(ID3D12Device* device, std::string& error) {
             }
 
     if (std::getenv("CS_XR_TEST") && !MakeGrid()) LOGW("xr: the test grid could not be made");  // test pictures only on request: they cost ~90 MiB
+    if (failed_) {  // an unproven grid upload: no headset thread is started
+        error = "VR: the graphics card did not confirm the test pictures";
+        return false;
+    }
     running_ = true;
     thread_ = std::thread([this] { Loop(); });
     return true;
@@ -417,7 +540,10 @@ bool Impl::Start(ID3D12Device* device, std::string& error) {
 
 bool Impl::MakeSwapchains(std::string& error) {
     uint32_t n = 0;
-    api_.EnumerateSwapchainFormats(session_, 0, &n, nullptr);
+    if (XR_FAILED(api_.EnumerateSwapchainFormats(session_, 0, &n, nullptr)) || n == 0) {
+        error = "VR: the headset's picture formats could not be read";
+        return false;
+    }
     std::vector<int64_t> formats(n);
     if (XR_FAILED(api_.EnumerateSwapchainFormats(session_, n, &n, formats.data()))) {
         error = "VR: the headset's picture formats could not be read";
@@ -479,14 +605,21 @@ void Impl::HandleEvents() {
                 focused_once_ = true;
                 head_recenter_ = true;
             }
+            if (s->state == XR_SESSION_STATE_READY || s->state == XR_SESSION_STATE_STOPPING) {
+                std::lock_guard lock(mu_);  // the latched head reading belongs to the session it was taken in
+                pending_.fresh = false;
+                pending_.n = 0;
+                next_time_ = 0;  // no reading until the headset thread has seen a frame of this session
+                session_gen_++;
+            }
             if (s->state == XR_SESSION_STATE_READY && !session_running_) {
                 XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
                 bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                 if (XR_SUCCEEDED(api_.BeginSession(session_, &bi))) session_running_ = true;
                 else failed_ = true;
             } else if (s->state == XR_SESSION_STATE_STOPPING && session_running_) {
-                api_.EndSession(session_);
-                session_running_ = false;
+                if (XR_FAILED(api_.EndSession(session_))) failed_ = true;
+                else session_running_ = false;
             } else if (s->state == XR_SESSION_STATE_EXITING || s->state == XR_SESSION_STATE_LOSS_PENDING) {
                 failed_ = true;
             }
@@ -518,9 +651,29 @@ void Impl::PlaceScreen(XrTime time) {
 
 // the head's rotation for the game's camera (game thread). The eyes' poses are what the layer is told the picture was
 // drawn for; the camera uses the first eye's orientation (the two are the same on a Quest)
-bool Impl::SampleHead(float r[3][3], float* out_tan_x, float* out_tan_y) {
+bool Impl::SampleHeadInner(float r[3][3], float* out_tan_x, float* out_tan_y) {
+    const uint32_t gen = session_gen_;  // before the time: a change from here on rejects this reading
     int64_t t = next_time_;
     if (!session_running_ || !t || failed_) return false;
+    // one head reading per picture: the game builds its camera several times a frame while the headset moves on, and the
+    // layer can only be told one pose. Every build until the present gets the first reading, so picture and pose agree
+    // (NoteFramePresented clears it)
+    {
+        std::lock_guard lock(mu_);
+        if (head_gen_ != gen) {
+            head_gen_ = gen;
+            have_head_ = false;
+        }
+        if (pending_.fresh) {
+            // the renderer takes the eyes' shear only while it is recent: every camera build keeps it so
+            stereo::g_xr_native_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            held_flag_ = pending_.held;
+            std::memcpy(r, last_r_, sizeof(last_r_));
+            *out_tan_x = pending_.s.tan_x;
+            *out_tan_y = pending_.s.tan_y;
+            return true;
+        }
+    }
     XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
     li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
     li.displayTime = t;
@@ -531,14 +684,19 @@ bool Impl::SampleHead(float r[3][3], float* out_tan_x, float* out_tan_y) {
     constexpr XrViewStateFlags kNeed = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
     if (XR_FAILED(api_.LocateViews(session_, &li, &vs, 2, &n, views)) || n != 2 || (vs.viewStateFlags & kNeed) != kNeed) {
         if (!have_head_) return false;
-        std::memcpy(r, last_r_, sizeof(last_r_));  // tracking blinked: hold the last turn and the pose it was drawn for
         std::lock_guard lock(mu_);
+        if (session_gen_ != gen) return false;  // the session changed since the reading began
+        held_flag_ = true;
+        std::memcpy(r, last_r_, sizeof(last_r_));  // tracking blinked: hold the last turn and the pose it was drawn for
+        stereo::g_xr_native_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         pending_.s = last_ws_;
         pending_.fresh = true;
+        pending_.held = true;
         *out_tan_x = last_ws_.tan_x;
         *out_tan_y = last_ws_.tan_y;
         return true;
     }
+    const double sampled_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
     const XrQuaternionf q = views[0].pose.orientation;
     float x = q.x, y = q.y, z = q.z, w = q.w;
     float len = std::sqrt(x * x + y * y + z * z + w * w);
@@ -564,8 +722,7 @@ bool Impl::SampleHead(float r[3][3], float* out_tan_x, float* out_tan_y) {
     // into the game's left handed view axes (z forward): the same turn with z flipped
     const float flip[3] = {1, 1, -1};
     for (int i = 0; i < 3; i++)
-        for (int j = 0; j < 3; j++) last_r_[i][j] = r[i][j] = rel[i][j] * flip[i] * flip[j];
-    have_head_ = true;
+        for (int j = 0; j < 3; j++) r[i][j] = rel[i][j] * flip[i] * flip[j];
     {
         static bool said = false;
         if (!said) {
@@ -580,6 +737,10 @@ bool Impl::SampleHead(float r[3][3], float* out_tan_x, float* out_tan_y) {
         }
     }
     std::lock_guard lock(mu_);
+    if (session_gen_ != gen) {  // the session changed since the reading began
+        head_recenter_ = true;  // whatever yaw this reading set belongs to the old one
+        return false;
+    }
     WorldSample& ws = pending_.s;
     ws.world = true;
     for (int i = 0; i < 2; i++) {
@@ -610,13 +771,21 @@ bool Impl::SampleHead(float r[3][3], float* out_tan_x, float* out_tan_y) {
         shear[i] = -(std::tan(f.angleRight) + std::tan(f.angleLeft)) / (2 * half_w * zoom) * zoom + (i ? -trim : trim);
         stereo::g_xr_native[i] = shear[i];
     }
-    stereo::g_xr_native_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     *out_tan_x = ws.tan_x = half_w * zoom;
     *out_tan_y = ws.tan_y = half_h * zoom;
     // the shear this picture is drawn with; the test modes of F5: 0 not compensated, -1 the other way, 2 the same picture in both eyes
     int shift = stereo::g_xr_shift.load();
     ws.move = float(app::Get().Separation()) / 1000.0f * float(shift == 2 ? 0 : shift);
+    ws.target = t;
+    ws.made_ms = sampled_ms;  // taken right after LocateViews, before the lock and the maths
+    std::memcpy(pending_.q[pending_.n % kSpread], ws.q[0], sizeof(ws.q[0]));
+    pending_.t[pending_.n % kSpread] = t;
+    pending_.n++;
     pending_.fresh = true;
+    pending_.held = false;
+    std::memcpy(last_r_, r, sizeof(last_r_));
+    have_head_ = true;
+    stereo::g_xr_native_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     last_ws_ = ws;
     return true;
 }
@@ -725,9 +894,18 @@ bool Impl::MakeGridOne(int variant) {
     if (FAILED(list_->Close())) return false;
     ID3D12CommandList* l[] = {list_.Get()};
     queue_->ExecuteCommandLists(1, l);
-    if (FAILED(queue_->Signal(xr_fence_.Get(), xr_value_ + 1))) return false;
+    if (FAILED(queue_->Signal(xr_fence_.Get(), xr_value_ + 1))) {
+        untracked_ = true;  // queued, with no way to know when it is done
+        failed_ = true;     // the allocator may not be reused
+        upload.Detach();    // nor the buffer freed
+        return false;
+    }
     xr_value_++;
-    return WaitXrFence(xr_value_);  // the upload buffer may go once the copy has run
+    if (WaitXrFence(xr_value_)) return true;  // the upload buffer may go once the copy has run
+    untracked_ = true;
+    failed_ = true;
+    upload.Detach();
+    return false;
 }
 
 // the test of the world layer: the grid in both eyes through the projection layer. Mode 3 is what the runtime asked for
@@ -773,6 +951,7 @@ bool Impl::GridFrame(const XrFrameState& fs, int mode) {
             LOGR("xr: view configuration: fovMutable %d", int(vp.fovMutable));
         for (int i = 0; i < 2; i++) grid_fov_[i] = views[i].fov;
         grid_native_ok_ = MakeGridOne(4) && MakeGridOne(5);
+        if (failed_) ok = false;  // an unproven upload: the allocator must not be reset
         for (int i = 0; i < 2; i++)
             LOGR("xr: eye %d fov left %.1f right %.1f up %.1f down %.1f degrees", i, views[i].fov.angleLeft * 57.29578f,
                  views[i].fov.angleRight * 57.29578f, views[i].fov.angleUp * 57.29578f, views[i].fov.angleDown * 57.29578f);
@@ -803,6 +982,7 @@ bool Impl::GridFrame(const XrFrameState& fs, int mode) {
             queue_->ExecuteCommandLists(1, l);
             ok = SUCCEEDED(queue_->Signal(xr_fence_.Get(), xr_value_ + 1));
             if (ok) xr_value_++;
+            else untracked_ = true;  // queued, with no way to know when it is done
         }
         for (int i = 0; i < 2 && ok; i++) ok = XR_SUCCEEDED(api_.ReleaseSwapchainImage(eyes_[i].chain, nullptr));
         if (!ok) failed_ = true;
@@ -850,6 +1030,13 @@ bool Impl::Frame() {
     XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
     if (XR_FAILED(api_.WaitFrame(session_, &wi, &fs))) return false;
     next_time_ = fs.predictedDisplayTime + fs.predictedDisplayPeriod;
+    if (fs.predictedDisplayPeriod > 0) {  // XrDuration: nanoseconds
+        uint32_t hz = uint32_t((1000000000 + fs.predictedDisplayPeriod / 2) / fs.predictedDisplayPeriod);
+        if (hz >= 60 && hz <= 144 && hz != g_display_hz && hz * 100 > g_display_hz * 55) {
+            g_display_hz = hz;
+            LOGR("xr: headset at %u Hz, the game is paced to it", hz);
+        }
+    }
     XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
     if (XR_FAILED(api_.BeginFrame(session_, &bi))) return false;
 
@@ -918,11 +1105,12 @@ bool Impl::Frame() {
             queue_->ExecuteCommandLists(1, l);
             ok = SUCCEEDED(queue_->Signal(xr_fence_.Get(), xr_value_ + 1));
             if (ok) xr_value_++;
+            else untracked_ = true;  // queued, with no way to know when it is done
         }
         {
             std::lock_guard lock(mu_);
             if (ok) sets_[set].last_read = xr_value_;  // the game waits for it: only once it is really queued
-            reading_ = -1;
+            if (!untracked_) reading_ = -1;            // an untracked read keeps its set to the end
         }
         bool released = ok;
         for (int i = 0; i < 2 && ok; i++) released = XR_SUCCEEDED(api_.ReleaseSwapchainImage(eyes_[i].chain, nullptr)) && released;
@@ -937,10 +1125,20 @@ bool Impl::Frame() {
     }
     XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerProjectionView pv[2];
-    if (have_picture_ && fs.shouldRender && shown_.world) {
+    if (!failed_ && have_picture_ && fs.shouldRender && shown_.world) {
         // a world picture: drawn for the head's pose, which the headset corrects to the pose at display time. Each eye's
         // picture is shifted by the renderer's off-axis shear: the point at infinity lands at x' = x + move in clip units
         const float m = shown_.move;
+        if (shown_.made_ms > 0) {  // log only: how old this picture's head pose is, and how far its predicted time was off
+            double now_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            double age = now_ms - shown_.made_ms;
+            double lead = double(fs.predictedDisplayTime - shown_.target) / 1e6;  // + = drawn for an earlier time than shown
+            diag_n_++;
+            diag_age_sum_ += age;
+            diag_age_max_ = std::max(diag_age_max_, age);
+            diag_lead_sum_ += lead;
+            diag_lead_abs_max_ = std::max(diag_lead_abs_max_, std::fabs(lead));
+        }
         for (int i = 0; i < 2; i++) {
             (void)m;
             pv[i] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
@@ -954,7 +1152,8 @@ bool Impl::Frame() {
         proj.viewCount = 2;
         proj.views = pv;
         layers[layer_count++] = reinterpret_cast<XrCompositionLayerBaseHeader*>(&proj);
-    } else if (have_picture_ && fs.shouldRender && placed_) {
+    } else if (!failed_ && have_picture_ && fs.shouldRender && placed_) {
+        diag_flat_++;
         float w = float(std::max(app::Get().xr_screen_width, 50u)) / 100.0f;
         float h = w * float(EyeHeight()) / float(EyeWidth());
         for (int i = 0; i < 2; i++) {
@@ -984,6 +1183,7 @@ void Impl::Loop() {
     auto exit_asked = std::chrono::steady_clock::time_point{};
     while (!failed_) {
         HandleEvents();
+        if (failed_) break;
         if (quit_) {  // leave the session the way the runtime expects: exit requested, STOPPING, ended
             if (!session_running_) break;
             auto now = std::chrono::steady_clock::now();
@@ -1013,9 +1213,30 @@ void Impl::Loop() {
             LOGR("xr: headset frames %llu, pictures published %llu, shown new %llu, frames with no new picture %llu",
                  (unsigned long long)frames_, (unsigned long long)pub, (unsigned long long)submitted_,
                  (unsigned long long)not_ready_);
+            if (head_ok_ || head_held_ || head_fail_ || diag_n_) {  // head look only; cumulative counts, 5 s window for the ages
+                LOGR("xr: head poses ok %llu, held %llu, failed %llu; world pictures shown %llu, flat %llu, pose age ms avg %.1f max %.1f, "
+                     "display-time lead ms avg %.1f max |%.1f|",
+                     (unsigned long long)head_ok_.load(), (unsigned long long)head_held_.load(), (unsigned long long)head_fail_.load(),
+                     (unsigned long long)diag_n_, (unsigned long long)diag_flat_, diag_n_ ? diag_age_sum_ / double(diag_n_) : 0.0,
+                     diag_age_max_, diag_n_ ? diag_lead_sum_ / double(diag_n_) : 0.0, diag_lead_abs_max_);
+                diag_age_sum_ = diag_age_max_ = diag_lead_sum_ = diag_lead_abs_max_ = 0;
+                diag_n_ = 0;  // averages cover the last 5 s; flat and the pose counts stay cumulative
+                decltype(spread_) sp;
+                {
+                    std::lock_guard lock(mu_);
+                    sp = spread_;
+                    spread_ = {};
+                }
+                LOGR("xr: head samples per picture avg %.1f max %u, display times max %u, spread deg max %.2f; turning over 50 deg/s: "
+                     "pictures %llu, spread deg avg %.2f max %.2f (fastest %.0f deg/s, pictures %llu)",
+                     sp.frames ? double(sp.samples) / double(sp.frames) : 0.0, sp.samples_max, sp.times_max, sp.spread_max,
+                     (unsigned long long)sp.fast, sp.fast ? sp.fast_spread_sum / double(sp.fast) : 0.0, sp.fast_spread_max,
+                     sp.speed_max, (unsigned long long)sp.frames);
+            }
         }
     }
     running_ = false;
+    g_display_hz = 0;
     LOGR("xr: headset loop ended (%s)", failed_ ? "failed" : "stopped");
     loop_done_ = true;
 }
@@ -1028,19 +1249,26 @@ void Impl::Shutdown() {
     if (thread_.joinable()) thread_.join();
     // the headset thread is gone: what its queue ran is done once its fence is. Without that proof the swapchains,
     // session and textures stay (a leak is better than a queued copy into destroyed buffers)
-    bool idle = !xr_fence_ || xr_value_ == 0 || WaitXrFence(xr_value_);
+    bool idle = !untracked_ && (!xr_fence_ || xr_value_ == 0 || WaitXrFence(xr_value_));
     if (!idle) {
-        LOGW("xr: the headset's last copy did not finish, its buffers are kept");
+        LOGW("xr: the headset's last copy cannot be proven done, its buffers are kept");
+        std::lock_guard lock(mu_);
+        kept_ = true;
+        for (Set& st : sets_)
+            for (auto& e : st.eye) e.Detach();  // a reference that is never released: the textures live on
+        for (auto& g : grid_) g.Detach();
+        alloc_.Detach();
+        list_.Detach();
+        queue_.Detach();
+        xr_fence_.Detach();
         return;
     }
-    if (api_.DestroyInstance && api_.DestroySession && api_.DestroySpace && api_.DestroySwapchain) {
-        for (Eye& e : eyes_)
-            if (e.chain) api_.DestroySwapchain(e.chain);
-        if (view_) api_.DestroySpace(view_);
-        if (local_) api_.DestroySpace(local_);
-        if (session_) api_.DestroySession(session_);
-        if (instance_) api_.DestroyInstance(instance_);
-    }
+    for (Eye& e : eyes_)
+        if (e.chain && api_.DestroySwapchain) api_.DestroySwapchain(e.chain);
+    if (view_ && api_.DestroySpace) api_.DestroySpace(view_);
+    if (local_ && api_.DestroySpace) api_.DestroySpace(local_);
+    if (session_ && api_.DestroySession) api_.DestroySession(session_);
+    if (instance_ && api_.DestroyInstance) api_.DestroyInstance(instance_);
     if (xr_event_) CloseHandle(xr_event_);
     // the loader stays loaded: the runtime's own threads may outlive the instance
 }
@@ -1048,6 +1276,7 @@ void Impl::Shutdown() {
 }  // namespace
 
 std::unique_ptr<Output> Create(ID3D12Device* device, std::string& error) {
+    Busy busy;  // StopForExit waits for a session that is being made
     {
         std::lock_guard lock(g_mu);
         if (g_exiting) {
@@ -1077,12 +1306,18 @@ void NoteFramePresented(uint64_t n) {
 }
 
 void StopForExit() {
-    std::lock_guard lock(g_mu);
-    g_exiting = true;  // no session is opened after this
-    if (g_active) {
-        LOGR("xr: headset closed for a relaunch");
-        g_active->CloseBounded();
+    {
+        std::lock_guard lock(g_mu);
+        g_exiting = true;  // no session is opened after this
     }
+    std::unique_lock lock(g_mu);
+    for (int i = 0; i < 300 && g_busy; i++) {  // one that is being made or destroyed finishes first
+        lock.unlock();
+        Sleep(10);
+        lock.lock();
+    }
+    if (g_busy) LOGW("xr: a headset session was still being made or closed after 3 s");
+    if (g_active) g_active->CloseBounded();  // still locked: no destructor can start in between
 }
 
 }  // namespace xr
