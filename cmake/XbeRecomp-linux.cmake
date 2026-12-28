@@ -58,12 +58,33 @@ endif()
 # another folder holding it.
 set(XBE_DXC_ROOT "$ENV{HOME}/tools/dxc-2025_07_14" CACHE PATH "the unpacked linux_dxc_2025_07_14 release (include/, lib/)")
 
+# Android has no ready DXC build: -DXBE_GLSLANG_DIR=<glslang source> and -DXBE_SPIRV_TOOLS_DIR=<SPIRV-Tools source with
+# external/spirv-headers inside> compile the shaders with glslang instead
+# (runtime/linux/glslang_bridge.cpp). Pinned: glslang 16.6.0, the zip of the tag, SHA-256
+#   a405dc18a69941044cf0cae820c0c2bd960f92dcb3810d0bc249447cc46f04e9
+set(XBE_GLSLANG_DIR "" CACHE PATH "glslang source, to compile shaders with it instead of DXC")
+set(XBE_SPIRV_TOOLS_DIR "" CACHE PATH "SPIRV-Tools source for glslang's legalisation")
+if(XBE_GLSLANG_DIR)
+    set(SPIRV-Headers_SOURCE_DIR ${XBE_SPIRV_TOOLS_DIR}/external/spirv-headers)
+    set(SPIRV_SKIP_TESTS ON CACHE BOOL "" FORCE)
+    set(SPIRV_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
+    set(SPIRV_WERROR OFF CACHE BOOL "" FORCE)
+    add_subdirectory(${XBE_SPIRV_TOOLS_DIR} ${CMAKE_BINARY_DIR}/spirv-tools EXCLUDE_FROM_ALL)
+    foreach(option ENABLE_GLSLANG_BINARIES GLSLANG_TESTS BUILD_EXTERNAL GLSLANG_ENABLE_INSTALL)
+        set(${option} OFF CACHE BOOL "" FORCE)
+    endforeach()
+    set(ALLOW_EXTERNAL_SPIRV_TOOLS ON CACHE BOOL "" FORCE)
+    set(ENABLE_OPT ON CACHE BOOL "" FORCE)
+    add_subdirectory(${XBE_GLSLANG_DIR} ${CMAKE_BINARY_DIR}/glslang EXCLUDE_FROM_ALL)
+endif()
+
 # Windows only parts of the runtime: the window, Direct3D renderers, XAudio2, SDL input, the Windows app shell.
 # gpu/spirv.cpp and gpu/texturedumper.cpp are Windows only too: runtime/linux/gpu_stubs_linux.cpp stands in for them
 set(XBE_LINUX_EXCLUDE
     "/app/(main|panel|focus_pause|game_code|handover|settings|splash|system_info)\\.cpp$"
-    "/linux/dxc_bridge\\.cpp$"
+    "/linux/(dxc|glslang)_bridge\\.cpp$"
     "/linux/first_start_linux\\.cpp$"
+    "/linux/disc_jni_android\\.cpp$"
     "/core/input\\.cpp$"
     "/audio/xaudio2\\.cpp$"
     "/gpu/(d3d11|d3d12|leiasr|movies|spirv|texturedumper|xr)\\.cpp$")
@@ -100,16 +121,29 @@ function(add_xbe_image_linux target xbe)
     target_include_directories(${target}_gen SYSTEM PRIVATE ${XBE_SDK_DIR}/runtime/cpu/freestanding)
     target_compile_options(${target}_gen PRIVATE ${XBE_GEN_OPT} -fno-strict-aliasing -ffp-contract=off -nostdinc -nostdinc++ -w)
     target_compile_definitions(${target}_gen PRIVATE NDEBUG X86_GAME_CODE)
+    # -DXBE_SPLIT_GAME=ON (Android app): the generated code is a library of its own, libgame.so, linked with a bare
+    # linker (no system libraries), so that libmain.so can be shipped without any of it
+    if(XBE_SPLIT_GAME)
+        if(NOT ANDROID OR NOT XBE_ANDROID_APP)
+            message(FATAL_ERROR "XBE_SPLIT_GAME needs the Android app build (-DXBE_ANDROID_APP=ON)")
+        endif()
+        # atomics inline: the helpers they would call live in a compiler library the bare link does not have
+        target_compile_options(${target}_gen PRIVATE -mno-outline-atomics)
+    endif()
 
     # the DXC bridge sees DXC's own Windows types (WinAdapter.h), so it is built apart from the runtime's shims
-    if(NOT EXISTS ${XBE_DXC_ROOT}/include/dxc/dxcapi.h)
+    if(XBE_GLSLANG_DIR)
+        add_library(${target}_dxc OBJECT ${XBE_SDK_DIR}/runtime/linux/glslang_bridge.cpp)
+        target_link_libraries(${target}_dxc PRIVATE glslang SPIRV glslang-default-resource-limits)
+    elseif(NOT EXISTS ${XBE_DXC_ROOT}/include/dxc/dxcapi.h)
         message(FATAL_ERROR "DXC not found: unpack the pinned linux_dxc release into XBE_DXC_ROOT (${XBE_DXC_ROOT}); see cmake/XbeRecomp-linux.cmake")
-    endif()
-    add_library(${target}_dxc OBJECT ${XBE_SDK_DIR}/runtime/linux/dxc_bridge.cpp)
-    target_include_directories(${target}_dxc PRIVATE ${XBE_DXC_ROOT}/include)
-    # a release build (XBE_DXC_NO_BAKE=ON) names no folder of the builder; the driver sets XBE_DXC_DIR instead
-    if(NOT XBE_DXC_NO_BAKE)
-        target_compile_definitions(${target}_dxc PRIVATE XBE_DXC_DEFAULT_DIR="${XBE_DXC_ROOT}/lib")
+    else()
+        add_library(${target}_dxc OBJECT ${XBE_SDK_DIR}/runtime/linux/dxc_bridge.cpp)
+        target_include_directories(${target}_dxc PRIVATE ${XBE_DXC_ROOT}/include)
+        # a release build (XBE_DXC_NO_BAKE=ON) names no folder of the builder; the driver sets XBE_DXC_DIR instead
+        if(NOT XBE_DXC_NO_BAKE)
+            target_compile_definitions(${target}_dxc PRIVATE XBE_DXC_DEFAULT_DIR="${XBE_DXC_ROOT}/lib")
+        endif()
     endif()
 
     # everything but the generated code and the xbe hash is one object library (${target}_host): the first-start recipe
@@ -124,9 +158,46 @@ function(add_xbe_image_linux target xbe)
     target_compile_options(${target}_host PRIVATE -fno-strict-aliasing
         "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${XBE_SDK_DIR}/runtime/compat/linux_prelude.h>")
     target_link_libraries(${target}_host PRIVATE Vulkan::Headers SDL3::SDL3-static tomlplusplus::tomlplusplus)
-    add_executable(${target} ${XBE_HASH} $<TARGET_OBJECTS:${target}_host> $<TARGET_OBJECTS:${target}_gen>
-        $<TARGET_OBJECTS:${target}_dxc>)
-    target_link_libraries(${target} PRIVATE pthread dl Vulkan::Headers SDL3::SDL3-static)
+    # -DXBE_ANDROID_APP=ON: the same objects as libmain.so for the app (runtime/linux/main_linux.cpp)
+    if(XBE_SPLIT_GAME)
+        # libmain.so keeps the game's tables and original functions unresolved; libgame.so brings them, loaded first and
+        # pulling libmain.so in. -z global puts libmain's hooks ahead of the generated code's weak functions.
+        add_library(${target} SHARED ${XBE_HASH} $<TARGET_OBJECTS:${target}_host> $<TARGET_OBJECTS:${target}_dxc>)
+        set_target_properties(${target} PROPERTIES OUTPUT_NAME main)
+        target_compile_definitions(${target}_host PRIVATE XBE_SPLIT_GAME)
+        target_link_options(${target} PRIVATE -Wl,-z,undefs -Wl,-z,global)
+        add_library(${target}_code SHARED ${XBE_SDK_DIR}/runtime/linux/game_library.c $<TARGET_OBJECTS:${target}_gen>)
+        set_target_properties(${target}_code PROPERTIES OUTPUT_NAME game LINKER_LANGUAGE CXX)
+        target_link_libraries(${target}_code PRIVATE ${target})
+        target_link_options(${target}_code PRIVATE -nostdlib -nostdlib++ -Wl,-z,undefs)
+        # the app's first start (no generated code in either): the build step, run from the native library folder, and
+        # the setup screen's disc reader
+        set(known ${XBE_SHA1} ${XBE_EXTRA_SHA1})
+        string(REPLACE ";" "," known "${known}")
+        add_executable(csbuild ${XBE_SDK_DIR}/runtime/linux/first_start_linux.cpp ${XBE_SDK_DIR}/runtime/linux/paths_linux.cpp
+            ${XBE_SDK_DIR}/runtime/kernel/disc.cpp ${XBE_SDK_DIR}/runtime/kernel/crypto.cpp)
+        add_library(csdisc SHARED ${XBE_SDK_DIR}/runtime/linux/disc_jni_android.cpp ${XBE_SDK_DIR}/runtime/kernel/disc.cpp)
+        foreach(t csbuild csdisc)
+            target_include_directories(${t} PRIVATE ${XBE_SDK_DIR}/runtime ${XBE_SDK_DIR}/runtime/compat
+                ${CMAKE_CURRENT_SOURCE_DIR}/src)
+            target_compile_options(${t} PRIVATE
+                "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${XBE_SDK_DIR}/runtime/compat/linux_prelude.h>")
+        endforeach()
+        target_compile_definitions(csbuild PRIVATE CS_KNOWN_XBE_SHA1="${known}" CS_GAME_EXE="libgame.so"
+            CS_VERSION="${PROJECT_VERSION}")
+        set_target_properties(csbuild PROPERTIES OUTPUT_NAME csbuild PREFIX lib SUFFIX .so)
+    elseif(ANDROID AND XBE_ANDROID_APP)
+        add_library(${target} SHARED ${XBE_HASH} $<TARGET_OBJECTS:${target}_host> $<TARGET_OBJECTS:${target}_gen>
+            $<TARGET_OBJECTS:${target}_dxc>)
+        set_target_properties(${target} PROPERTIES OUTPUT_NAME main)
+    else()
+        add_executable(${target} ${XBE_HASH} $<TARGET_OBJECTS:${target}_host> $<TARGET_OBJECTS:${target}_gen>
+            $<TARGET_OBJECTS:${target}_dxc>)
+    endif()
+    target_link_libraries(${target} PRIVATE $<$<NOT:$<PLATFORM_ID:Android>>:pthread> dl $<$<PLATFORM_ID:Android>:log> Vulkan::Headers SDL3::SDL3-static)
+    if(XBE_GLSLANG_DIR)
+        target_link_libraries(${target} PRIVATE glslang SPIRV glslang-default-resource-limits)
+    endif()
 
     # the first-start driver and its recipe, see add_xbe_first_start_linux below
     set(XBE_FIRST_START_SHA1 ${XBE_SHA1} ${XBE_EXTRA_SHA1})
@@ -146,6 +217,10 @@ endfunction()
 #   recipe/config, xdk      the recompiler's inputs
 # Variables: XBE_EXTRA_SHA1 (more xbe SHA-1s the build accepts, set before add_xbe_image_linux).
 function(add_xbe_first_start_linux game_exe config)
+    # the first-start recipe ships no glslang libraries: a glslang build (Android) has no first-start distribution
+    if(XBE_GLSLANG_DIR)
+        return()
+    endif()
     set(image ${XBE_FIRST_START_IMAGE})
     if(NOT TARGET xbe_recomp)
         message(FATAL_ERROR "the first-start driver needs -DXBE_BUILD_RECOMP=ON")

@@ -1,6 +1,8 @@
 #pragma once
 // the voices' resampler: a curve through the 8 samples around the point, as measured on a console
+#if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>
+#endif
 
 #include <cstdint>
 
@@ -29,10 +31,15 @@ struct Resampler {
 
     // oldest sample first
     float Run(const float* samples) const {
+#if !(defined(__x86_64__) || defined(_M_X64))
+        float four[4];
+        for (uint32_t i = 0; i < 4; i++) four[i] = weight_[i] * samples[i] + weight_[i + 4] * samples[i + 4];
+#else
         __m128 low = _mm_mul_ps(_mm_loadu_ps(weight_), _mm_loadu_ps(samples));
         __m128 high = _mm_mul_ps(_mm_loadu_ps(weight_ + 4), _mm_loadu_ps(samples + 4));
         float four[4];
         _mm_storeu_ps(four, _mm_add_ps(low, high));
+#endif
         return four[0] + four[1] + four[2] + four[3];
     }
 

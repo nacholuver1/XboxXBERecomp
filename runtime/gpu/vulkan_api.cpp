@@ -1,5 +1,7 @@
 #include "gpu/vulkan_api.h"
 
+#include <cstring>
+
 #ifndef _WIN32
 #include <dlfcn.h>
 
@@ -47,11 +49,26 @@ void LoadInstanceFunctions(VkInstance instance) {
 #undef VK_LOAD_INSTANCE
 }
 
-const char* LoadDeviceFunctions(VkDevice device) {
+// the name a Vulkan 1.1 device knows a newer function by
+static const char* CompatName(const char* name) {
+    static constexpr const char* kNames[][2] = {
+        {"vkQueueSubmit2", "vkQueueSubmit2KHR"},
+        {"vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR"},
+        {"vkWaitSemaphores", "vkWaitSemaphoresKHR"},
+        {"vkGetSemaphoreCounterValue", "vkGetSemaphoreCounterValueKHR"},
+        {"vkCmdSetPrimitiveTopology", "vkCmdSetPrimitiveTopologyEXT"},
+        {"vkCmdBindVertexBuffers2", "vkCmdBindVertexBuffers2EXT"}};
+    for (auto& n : kNames)
+        if (!std::strcmp(name, n[0])) return n[1];
+    return name;
+}
+
+const char* LoadDeviceFunctions(VkDevice device, bool compat) {
     const char* missing = nullptr;
 #define VK_LOAD_DEVICE(name)                                                      \
-    name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name));     \
-    if (!name && !missing) missing = #name;
+    name = reinterpret_cast<PFN_##name>(                                          \
+        vkGetDeviceProcAddr(device, compat ? CompatName(#name) : #name));          \
+    if (!name && !missing && !(compat && std::strstr(#name, "Rendering"))) missing = #name;
     VK_DEVICE_FUNCTIONS(VK_LOAD_DEVICE)
 #undef VK_LOAD_DEVICE
     return missing;

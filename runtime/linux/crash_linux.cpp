@@ -3,7 +3,12 @@
 // through a pipe made at install, so its module paths can be masked before they reach the file.
 #include "linux/crash_linux.h"
 
+#ifndef __ANDROID__
 #include <execinfo.h>
+#else
+static int backtrace(void**, int) { return 0; }
+static void backtrace_symbols_fd(void* const*, int, int) {}
+#endif
 #include <fcntl.h>
 #include <signal.h>
 #include <string.h>

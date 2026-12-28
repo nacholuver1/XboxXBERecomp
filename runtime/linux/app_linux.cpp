@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
@@ -52,6 +53,20 @@ Mode Output() { return Desktop(); }
 Mode CachedOutput() { return Desktop(); }
 std::vector<Monitor> Monitors() { return {{"headless", 1, Desktop(), true}}; }
 void* FindMonitor(const std::string&) { return nullptr; }
+#ifdef __ANDROID__
+float RenderScale(uint32_t guest_height) {
+    // Drawn at the screen's height times render_percent (the game's 480 lines stretched over a phone are soft). The
+    // last size seen stays: a window without one must not drop every render target.
+    static std::atomic<uint32_t> screen{0};
+    uint32_t w = 0, h = 0;
+    linuxwin::ClientSize(w, h);
+    if (w && h) screen = std::min(w, h);  // the short side: the game is played sideways
+    // at most 200% on a phone: more is GPU memory for nothing visible
+    const uint32_t percent = std::min(Get().render_percent, 200u);
+    if (guest_height && screen) return std::max(screen * (percent / 100.0f) / guest_height, 0.1f);
+    return 1.0f;
+}
+#else
 // the height the picture has in the window (fitted at FrameAspect, as it is presented) times render_percent. A new size
 // counts once it has held still for half a second: a window being dragged must not remake every render target each frame
 float RenderScale(uint32_t guest_height) {
@@ -74,6 +89,7 @@ float RenderScale(uint32_t guest_height) {
     if (!guest_height || used == 0) return 1.0f;
     return std::max(used * (Get().render_percent / 100.0f) / guest_height, 0.1f);
 }
+#endif
 bool Widescreen() { return true; }
 float PresentAspect() { return 16.0f / 9.0f; }
 float FrameAspect() { return 16.0f / 9.0f; }

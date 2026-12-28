@@ -18,6 +18,9 @@ namespace linuxwin {
 namespace {
 SDL_Window* g_window = nullptr;
 std::atomic<uint64_t> g_size{0};  // width << 32 | height, read as one
+#ifdef __ANDROID__
+std::atomic<uint32_t> g_foreground{0};
+#endif
 
 void StoreSize() {
     int w = 0, h = 0;
@@ -45,9 +48,15 @@ bool Open(uint32_t width, uint32_t height, const char* title) {
         LOGE("window: SDL_Init failed: %s", SDL_GetError());
         return false;
     }
+#ifdef __ANDROID__
+    // the whole screen, sideways: a resizable window would follow the phone into portrait and keep the system bars
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    g_window = SDL_CreateWindow(title, int(width), int(height), SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN);
+#else
     // every pixel of a scaled display (Retina, Wayland), not a smaller picture the desktop enlarges
     g_window = SDL_CreateWindow(title, int(width), int(height),
                                 SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+#endif
     if (!g_window) {
         LOGE("window: SDL_CreateWindow failed: %s", SDL_GetError());
         SDL_Quit();
@@ -81,6 +90,12 @@ void Pump(uint32_t timeout_ms) {
             case SDL_EVENT_WINDOW_RESIZED:
                 StoreSize();
                 break;
+#ifdef __ANDROID__
+            case SDL_EVENT_DID_ENTER_FOREGROUND:
+                g_foreground++;
+                break;
+#endif
+#ifndef __ANDROID__  // the app's cheats menu keeps the switches there: a key would not reach it
             case SDL_EVENT_KEY_DOWN:  // the function keys, as the window message GameInfo::message takes on Windows
                 if (app::kGame.message && !e.key.repeat && e.key.scancode >= SDL_SCANCODE_F1 &&
                     e.key.scancode <= SDL_SCANCODE_F12) {
@@ -88,12 +103,23 @@ void Pump(uint32_t timeout_ms) {
                     app::kGame.message(g_window, WM_KEYDOWN, VK_F1 + (e.key.scancode - SDL_SCANCODE_F1), 0, &result);
                 }
                 break;
+#endif
             default: break;
         }
         got = SDL_PollEvent(&e);
     }
     input::PublishKeyboard();
 }
+
+#ifdef __ANDROID__
+bool HasNativeWindow() {
+    // SDL clears it when Android destroys the surface and sets it again with the new one
+    return g_window && SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER,
+                                              nullptr);
+}
+
+uint32_t ForegroundCount() { return g_foreground; }
+#endif
 
 void ClientSize(uint32_t& width, uint32_t& height) {
     const uint64_t size = g_size;

@@ -104,6 +104,9 @@ bool IsIso(const fs::path& p) {
     std::transform(ext.begin(), ext.end(), ext.begin(), [](wchar_t c) { return wchar_t(std::towlower(c)); });
     return ext == L".iso";
 #else
+#ifdef __ANDROID__
+    if (p.native().rfind("/proc/self/fd/", 0) == 0) return true;  // the disc image the player picked, held open
+#endif
     return LowerAscii(p.extension().native()) == ".iso";  // native bytes: a non-ASCII extension cannot throw
 #endif
 }
