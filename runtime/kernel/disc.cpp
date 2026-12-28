@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 
 #ifdef _WIN32
@@ -74,7 +75,16 @@ uint32_t Disc::ReadAt(uint64_t at, void* out, uint32_t len) const {
 
 bool Disc::Open(const std::filesystem::path& path, std::string& error) {
     path_ = path;
-    file_ = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    // A descriptor this process holds (the Android file picker's): opening the /proc link again would ask for the
+    // file's own permissions, which the app does not have, so the descriptor is duplicated
+#ifdef __ANDROID__
+    int held = -1, used = 0;
+    const std::string& name = path.native();
+    if (std::sscanf(name.c_str(), "/proc/self/fd/%d%n", &held, &used) == 1 && held >= 0 && size_t(used) == name.size())
+        file_ = fcntl(held, F_DUPFD_CLOEXEC, 0);
+    else
+#endif
+        file_ = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (file_ == -1) {
         error = "cannot open the file";
         return false;

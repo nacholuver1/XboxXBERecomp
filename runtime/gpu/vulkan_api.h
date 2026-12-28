@@ -100,6 +100,12 @@ namespace gpu {
     X(vkCmdPipelineBarrier2)         \
     X(vkCmdBeginRendering)           \
     X(vkCmdEndRendering)             \
+    X(vkCreateRenderPass)            \
+    X(vkDestroyRenderPass)           \
+    X(vkCreateFramebuffer)           \
+    X(vkDestroyFramebuffer)          \
+    X(vkCmdBeginRenderPass)          \
+    X(vkCmdEndRenderPass)            \
     X(vkCmdBindPipeline)             \
     X(vkCmdPushDescriptorSetKHR)     \
     X(vkCmdSetViewport)              \
@@ -136,6 +142,7 @@ VK_DEVICE_FUNCTIONS(VK_DECLARE_FUNCTION)
 bool LoadVulkan();
 void LoadInstanceFunctions(VkInstance instance);
 // the name of the first function the driver lacks, null when it has them all
-const char* LoadDeviceFunctions(VkDevice device);
+// compat: a Vulkan 1.1 device, its newer functions under their extension names, no dynamic rendering
+const char* LoadDeviceFunctions(VkDevice device, bool compat);
 
 }  // namespace gpu

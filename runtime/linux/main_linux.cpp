@@ -2,6 +2,8 @@
 // [--<option>[=0|1]]: finds the game (a disc image or a folder), boots the guest and keeps the main thread for the
 // window's events (Vulkan) or just the clock (null).
 // A SIGINT, SIGTERM or a closed window ends the run through the same clean exit as --seconds.
+#include <vector>
+#include <string>
 #include <unistd.h>
 
 #include <algorithm>
@@ -57,13 +59,33 @@ int UnknownOption(const char* arg) {
 }
 }  // namespace
 
+#ifdef __ANDROID__
+// the app's activity loads this as libmain.so and calls SDL_main, which SDL_main.h renames main to
+#include <SDL3/SDL_main.h>
+#include <SDL3/SDL_system.h>
+#endif
+
 int main(int argc, char** argv) {
+#ifdef __ANDROID__
+    // an app has no HOME and no exe folder of its own: everything goes to the app's files folder, which adb can read
+    if (const char* files = SDL_GetAndroidExternalStoragePath()) {
+        const std::string data_dir = std::string(files) + "/data";
+        std::error_code made;
+        std::filesystem::create_directories(data_dir, made);  // DataDir() takes only a folder that exists
+        setenv("CS_DATA_DIR", data_dir.c_str(), 0);
+        setenv("CS_CONFIG_DIR", data_dir.c_str(), 0);
+    }
+    setenv("XBE_LOG", "1", 0);
+    // controllers through Android's own input, also on USB: the app sees their keys (Select opens the cheats menu)
+    setenv("SDL_JOYSTICK_HIDAPI", "0", 0);
+#endif
     int seconds = 0;
     int render_percent = 0;  // 0: as settings.toml says
     bool relaunched = false;  // kernel::Relaunch started this image again: the session and its log carry on
     const char* renderer = std::getenv("XBE_RENDERER");
     if (!renderer) renderer = "vulkan";  // --renderer null: a headless run
     const char* audio_out = nullptr;
+    std::vector<std::string> options;  // --option key=0|1: a game switch, over the settings file
     for (int i = 1; i < argc; i++) {
         if (!std::strcmp(argv[i], "--seconds") && i + 1 < argc && std::isdigit(uint8_t(argv[i + 1][0])))
             seconds = std::atoi(argv[++i]);
@@ -80,6 +102,9 @@ int main(int argc, char** argv) {
             render_percent = std::clamp(render_percent, 20, 300);
         }
         else if (!std::strcmp(argv[i], "--relaunched")) relaunched = true;
+#ifdef __ANDROID__
+        else if (!std::strcmp(argv[i], "--option") && i + 1 < argc) options.push_back(argv[++i]);
+#endif
         else if (argv[i][0] != '-') app::Get().game_path = argv[i];
         else if (!SetOption(argv[i])) return UnknownOption(argv[i]);
     }
@@ -114,7 +139,18 @@ int main(int argc, char** argv) {
     if (std::string n = linuxpaths::FallbackNote(); !n.empty()) LOGR("note: %s", n.c_str());
     LOGR("folders: data %s, settings %s%s", data.string().c_str(), linuxpaths::ConfigDir().string().c_str(),
          linuxpaths::Overridden() ? " (portable or launcher folder)" : "");
+#ifdef __ANDROID__
+    const std::string app_game = app::Get().game_path;
     app::Load();
+    // the app says where the disc is at each start (a held descriptor): a saved game_path must not replace it
+    if (!app_game.empty()) app::Get().game_path = app_game;
+#else
+    app::Load();
+#endif
+    for (const std::string& option : options)
+        for (const app::Option& o : app::kGame.options)
+            if (o.flag && (option == std::string(o.key) + "=1" || option == std::string(o.key) + "=0"))
+                *o.flag = option.back() == '1';
     // the command line wins
     if (render_percent) app::Get().render_percent = uint32_t(render_percent);
     for (int i = 1; i < argc; i++) SetOption(argv[i]);
@@ -151,5 +187,8 @@ int main(int argc, char** argv) {
     else LOGR("headless run of %d s over", seconds);
     logx::Flush();
     kernel::Shutdown(0);
+#ifdef __ANDROID__
+    std::_Exit(0);  // the process would otherwise live on, and a second start would find the old state
+#endif
     return 0;
 }

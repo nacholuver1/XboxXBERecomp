@@ -1,6 +1,8 @@
 #pragma once
 // the library's HRTF, its tables read from the title's own image: every XDK links the same ones
+#if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -70,12 +72,17 @@ public:
     // latest: the newest of kReach samples
     float Run(const float* latest) const {
         const float* x = latest - delay_ - (kTaps - 1);
+#if !(defined(__x86_64__) || defined(_M_X64))
+        float sum[4] = {};
+        for (uint32_t k = 0; k < kTaps; k++) sum[k & 3] += taps_[k] * x[k];
+#else
         __m128 four = _mm_setzero_ps();
         for (uint32_t k = 0; k < kTaps; k += 4) {
             four = _mm_add_ps(four, _mm_mul_ps(_mm_loadu_ps(taps_ + k), _mm_loadu_ps(x + k)));
         }
         float sum[4];
         _mm_storeu_ps(sum, four);
+#endif
         return sum[0] + sum[1] + sum[2] + sum[3];
     }
 

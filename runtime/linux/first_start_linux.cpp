@@ -46,6 +46,11 @@ extern char** environ;
 
 namespace fs = std::filesystem;
 
+// Android (the app's build step): this program is libcsbuild.so in the app's native library folder, the only place
+// an app may run programs from. The app names the folders: CS_RECIPE_DIR (unpacked from the APK) and CS_CODE_DIR (the
+// result, libgame.so, in private storage). The compiler is the bundled Zig (libzig.so, ZIG_LIB_DIR set by the app),
+// the result is linked against the app's own libmain.so, and the game is never started from here.
+
 // paths_linux.cpp asks for the folder of the executable (portable.txt, last-resort data folder)
 namespace app {
 fs::path ExeDir() {
@@ -57,9 +62,20 @@ fs::path ExeDir() {
 
 namespace {
 
+#ifdef __ANDROID__
+constexpr bool kLowPriority = false;  // the player is waiting on this screen, nothing else runs for them
+#else
+constexpr bool kLowPriority = true;
+#endif
 constexpr const char* kStampMagic = "crimsonskies-first-start 1";
 constexpr uint64_t kNeedBytes = 700ull << 20;  // generated sources 118 MB + objects 15 MB + the executable, with room
 constexpr uint64_t kJobBytes = 512ull << 20;   // the compile budget per job, as the Windows build
+#ifdef __ANDROID__
+constexpr const char* kRecompName = "libxbe_recomp.so";
+constexpr const char* kZigName = "libzig.so";
+#else
+constexpr const char* kRecompName = "xbe_recomp";
+#endif
 
 fs::path g_log;  // build.log, once the folder exists
 double g_lo = 0, g_hi = 1;  // the part of the progress bar the running step may use
@@ -227,7 +243,12 @@ bool LoadRecipe(const fs::path& dir, Recipe& r, std::string& why) {
             why = std::string("recipe.txt has no ") + k;
             return false;
         }
-    if (r.objs.empty() || r.cflags.empty()) {
+#ifdef __ANDROID__
+    const bool no_objs = false;  // the runtime is the app's libmain.so
+#else
+    const bool no_objs = r.objs.empty();
+#endif
+    if (no_objs || r.cflags.empty()) {
         why = "recipe.txt lists no objects or flags";
         return false;
     }
@@ -319,7 +340,11 @@ pid_t Start(const std::vector<std::string>& argv, int log_fd, const fs::path& cw
         posix_spawn_file_actions_adddup2(&fa, log_fd, 1);
         posix_spawn_file_actions_adddup2(&fa, log_fd, 2);
     }
+#ifdef __ANDROID__
+    (void)cwd;  // needs Android 14; every path given is a full one
+#else
     if (!cwd.empty()) posix_spawn_file_actions_addchdir_np(&fa, cwd.c_str());
+#endif
     pid_t pid = -1;
     int rc = posix_spawn(&pid, argv[0].c_str(), &fa, nullptr, av.data(), environ);
     posix_spawn_file_actions_destroy(&fa);
@@ -497,7 +522,11 @@ std::string StampText(const Recipe& r, const std::string& xbe_sha1, const fs::pa
     s += "host " + r.one.at("host_id") + "\n";
     s += "xdk " + r.one.at("xdk_id") + "\n";
     s += "recipe " + Sha1(r.text) + "\n";
-    s += "recomp " + FileSha1(bindir / "xbe_recomp") + "\n";
+    s += "recomp " + FileSha1(bindir / kRecompName) + "\n";
+#ifdef __ANDROID__
+    // the link's and the fixed sources' flags are in this program, not in the recipe
+    s += "driver " + FileSha1(bindir / "libcsbuild.so") + "\n";
+#endif
     s += "config " + FileSha1(r.dir / "config" / "game.toml") + "\n";
     s += "compiler " + compiler + "\n";
     return s;
@@ -572,8 +601,8 @@ void Build(const Recipe& r, const fs::path& bindir, const fs::path& cxx, const s
            const fs::path& exe, const std::string& compiler) {
     std::error_code ec;
     fs::path gen = code / "gen";
-    fs::path recomp = bindir / "xbe_recomp";
-    if (access(recomp.c_str(), X_OK) != 0) Fail("xbe_recomp is missing next to this program (" + recomp.string() + ")");
+    fs::path recomp = bindir / kRecompName;
+    if (access(recomp.c_str(), X_OK) != 0) Fail("the recompiler is missing (" + recomp.string() + "): reinstall the app");
     if (!r.one.count("xdk_id") || !fs::is_directory(r.dir / "xdk", ec)) Fail("the recipe's xdk folder is missing");
 
     int log_fd = open(g_log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -620,11 +649,13 @@ void Build(const Recipe& r, const fs::path& bindir, const fs::path& cxx, const s
     std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) {  // biggest first: the long ones start early
         return fs::file_size(a.src) > fs::file_size(b.src);
     });
+#ifndef __ANDROID__  // the app's libmain.so carries the hash it was built for
     {
         std::ofstream h(gen / "xbe_hash.cpp");
         h << "extern const char kImageSha1[] = \"" << xbe_sha1 << "\";\n";
         jobs.push_back({gen / "xbe_hash.cpp", gen / "xbe_hash.o"});
     }
+#endif
     std::optional<uint64_t> ram = MemoryBudget();
     int n_jobs = std::max(1, Cores() - 1);
     if (const char* j = std::getenv("CS_BUILD_JOBS")) {  // the whole string digits, 1..64; still capped by memory below
@@ -639,6 +670,9 @@ void Build(const Recipe& r, const fs::path& bindir, const fs::path& cxx, const s
     Progress(0.08, "Compiling the game code (" + std::to_string(jobs.size()) + " parts, " + std::to_string(n_jobs) + " at a time)");
 
     std::vector<std::string> base = {cxx.string()};
+#ifdef __ANDROID__
+    base.push_back("c++");  // zig's C++ compiler
+#endif
     for (auto& f : r.cflags) base.push_back(Expand(f, r, gen));
     std::map<pid_t, size_t> running;
     size_t next = 0, done = 0;
@@ -649,7 +683,7 @@ void Build(const Recipe& r, const fs::path& bindir, const fs::path& cxx, const s
             av.insert(av.end(), {"-c", jobs[next].src.string(), "-o", jobs[next].obj.string() + ".tmp"});
             std::string line = "== compile " + jobs[next].src.filename().string() + "\n";
             if (write(log_fd, line.data(), line.size()) < 0) {}
-            pid_t p = Start(av, log_fd, {}, true);
+            pid_t p = Start(av, log_fd, {}, kLowPriority);
             if (p < 0) {
                 failed = "cannot start " + cxx.string();
                 break;
@@ -689,6 +723,31 @@ void Build(const Recipe& r, const fs::path& bindir, const fs::path& cxx, const s
         Fail(failed + ":\n" + LogTail(g_log, 1500));
     }
 
+#ifdef __ANDROID__
+    // 3. the link: the generated objects and the two small fixed sources, against the app's libmain.so
+    Progress(0.93, "Linking the game");
+    const std::string target = "--target=aarch64-linux-android";
+    std::vector<std::string> link = {cxx.string(), "ld.lld", "-shared", "-soname", "libgame.so", "--eh-frame-hdr",
+                                     "--hash-style=both", "-z", "now", "-z", "relro", "-z", "undefs", "--gc-sections",
+                                     "--strip-debug"};
+    for (const char* name : {"game_library.c", "outline_atomics.S"}) {
+        fs::path obj = gen / (std::string(name) + ".o");
+        std::vector<std::string> av = {cxx.string(), "cc", "-target", "aarch64-linux-android", "-c", "-O2", "-fPIC",
+                                       "-fno-sanitize=undefined", "-nostdinc", (r.dir / name).string(), "-o",
+                                       obj.string()};
+        pid = Start(av, log_fd, {}, kLowPriority);
+        if (pid < 0 || Wait(pid) != 0) Fail(std::string("the compiler failed on ") + name + ":\n" + LogTail(g_log, 1500));
+        link.push_back(obj.string());
+    }
+    for (auto& j : jobs) link.push_back(j.obj.string());
+    link.push_back((bindir / "libmain.so").string());
+    fs::path tmp_exe = exe.string() + ".tmp";
+    link.insert(link.end(), {"-o", tmp_exe.string()});
+    std::string line = "== link " + exe.filename().string() + "\n";
+    if (write(log_fd, line.data(), line.size()) < 0) {}
+    pid = Start(link, log_fd, {}, kLowPriority);
+    if (pid < 0 || Wait(pid) != 0) Fail("the link failed:\n" + LogTail(g_log, 1500));
+#else
     // 3. the link: the runtime's objects, the generated ones, SDL
     Progress(0.93, "Linking the game");
     std::vector<std::string> link = {cxx.string()};
@@ -703,10 +762,16 @@ void Build(const Recipe& r, const fs::path& bindir, const fs::path& cxx, const s
     if (write(log_fd, line.data(), line.size()) < 0) {}
     pid = Start(link, log_fd, {}, true);
     if (pid < 0 || Wait(pid) != 0) Fail("the link failed:\n" + LogTail(g_log, 1500));
+#endif
     close(log_fd);
     fs::rename(tmp_exe, exe, ec);
     if (ec) Fail("cannot move the game into place: " + ec.message());
+#ifdef __ANDROID__
+    // Android loads only read-only code from an app's own files
+    if (chmod(exe.c_str(), 0500) != 0) Fail("The game file could not be made ready");
+#else
     chmod(exe.c_str(), 0755);
+#endif
     RemoveGenerated(gen);
 
     // the stamp, last
@@ -996,7 +1061,14 @@ int main(int argc, char** argv) {
     fs::path bindir = app::ExeDir();
     Recipe r;
     std::string why;
+#ifdef __ANDROID__
+    const char* recipe_dir = std::getenv("CS_RECIPE_DIR");
+    if (!recipe_dir || !*recipe_dir) Fail("CS_RECIPE_DIR is not set");
+    if (!LoadRecipe(recipe_dir, r, why)) Fail(why);
+    build_only = true;
+#else
     if (!LoadRecipe(bindir / "recipe", r, why)) Fail(why);
+#endif
 
     // 1. the game: which xbe, and is it one this build supports
     std::vector<uint8_t> xbe;
@@ -1014,8 +1086,16 @@ int main(int argc, char** argv) {
 
     // 2. the stamp
     if (std::string n = linuxpaths::FallbackNote(); !n.empty()) std::fprintf(stderr, "note: %s\n", n.c_str());
+#ifndef __ANDROID__
     linuxpaths::Export();  // the game and every child use the folders chosen here
+#endif
+#ifdef __ANDROID__
+    const char* code_dir = std::getenv("CS_CODE_DIR");
+    if (!code_dir || !*code_dir) Fail("CS_CODE_DIR is not set");
+    fs::path code = code_dir;
+#else
     fs::path code = linuxpaths::DataDir() / "gamecode";
+#endif
     std::error_code ec;
     fs::create_directories(code, ec);
     if (ec) Fail("cannot make " + code.string() + ": " + ec.message());
@@ -1029,6 +1109,26 @@ int main(int argc, char** argv) {
         flock(lock, LOCK_EX);
     }
 
+#ifdef __ANDROID__
+    const fs::path cxx = bindir / kZigName;
+    if (access(cxx.c_str(), X_OK) != 0) Fail("the compiler is missing (" + cxx.string() + "): reinstall the app");
+    // one Zig is shipped with each app version: the recipe's host_id (libmain.so) covers it
+    const std::string compiler_line = "zig (bundled)";
+    const std::string want = StampText(r, sha, bindir, compiler_line);
+    std::string have;
+    ReadFile(stamp, have);
+    bool current = !rebuild && access(exe.c_str(), R_OK) == 0 && have == want;
+    if (current) Progress(1.0, "Already built");
+    else {
+        struct statvfs vfs;
+        if (statvfs(code.c_str(), &vfs) == 0 && uint64_t(vfs.f_bavail) * vfs.f_frsize < kNeedBytes)
+            Fail("Not enough free space: free about 1 GB on the phone, then try again");
+        fs::remove(stamp, ec);  // the last library stays until the new one is renamed over it
+        fs::remove(exe.string() + ".tmp", ec);
+        Progress(0.0, "Preparing the game from your disc (first start, a few minutes)");
+        Build(r, bindir, cxx, xbe, sha, retail, code, want, exe, compiler_line);
+    }
+#else
     std::string compiler_line;
     fs::path cxx = FindCompiler(compiler_line, code / "cxx-version.tmp", false);
     std::string want = StampText(r, sha, bindir, cxx.empty() ? "" : compiler_line);
@@ -1057,6 +1157,7 @@ int main(int argc, char** argv) {
         Progress(0.0, "Building the game's code from your game files (first start, a few minutes)");
         Build(r, bindir, cxx, xbe, sha, retail, code, want, exe, compiler_line);
     }
+#endif
     if (lock >= 0) close(lock);
     if (build_only) return 0;
 

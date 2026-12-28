@@ -8,6 +8,10 @@
 #include <windows.h>
 #endif
 
+#ifdef XBE_SPLIT_GAME
+#include <dlfcn.h>
+#endif
+
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -77,6 +81,15 @@ bool Load(const std::filesystem::path&) {
     g_lo = X86CodeBase;
     g_hi = X86CodeEnd;
     g_entry = X86EntryPoint;
+#ifdef XBE_SPLIT_GAME
+    // the generated code is libgame.so: the hooks here must have taken the place of its weak functions
+    Dl_info self{}, info{};
+    dladdr(reinterpret_cast<void*>(&Load), &self);
+    size_t hooked = 0;
+    for (const X86FuncMapping* m = g_mappings; m->host; m++)
+        if (dladdr(reinterpret_cast<void*>(m->host), &info) && info.dli_fbase == self.dli_fbase) hooked++;
+    LOGR("dispatch: %zu of the game library's functions run the runtime's code", hooked);
+#endif
     return true;
 }
 #else

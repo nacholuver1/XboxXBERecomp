@@ -1,3 +1,9 @@
+#ifdef __ANDROID__
+#include <SDL3/SDL_system.h>
+#include <jni.h>
+#include <chrono>
+#include <thread>
+#endif
 #ifndef _WIN32
 #include <fcntl.h>
 #include <signal.h>
@@ -236,6 +242,48 @@ const char* ImageExe(std::string xbe_path) {
 // no handover on Linux: the old window closes and the new one opens
 std::wstring HandoverEvent(unsigned long process) { return L"Handover-" + std::to_wstring(process); }
 
+#ifdef __ANDROID__
+namespace {
+
+// the activity's restartGame(): a helper activity in its own process ends this one and starts the game again
+bool RestartActivity() {
+    bool asked = false;
+    // a thread of its own: Java must not run on a guest thread's stack
+    std::thread([&asked] {
+        JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+        jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+        if (!env || !activity) return;
+        jclass cls = env->GetObjectClass(activity);
+        jmethodID restart = env->GetMethodID(cls, "restartGame", "()V");
+        if (restart) env->CallVoidMethod(activity, restart);
+        asked = restart && !env->ExceptionCheck();
+        if (env->ExceptionCheck()) {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+        }
+        env->DeleteLocalRef(cls);
+        env->DeleteLocalRef(activity);
+    }).join();
+    return asked;
+}
+
+}  // namespace
+
+// one image on Android, so the restart is always into this app; HalReturnToFirmware has left launch.bin for it
+void Relaunch(const char* exe) {
+    ::gpu::texturedumper::DrainPngWrites();
+    LOGR("relaunch: restarting into %s", exe);
+    logx::Flush();
+    if (RestartActivity()) {
+        std::this_thread::sleep_for(std::chrono::seconds(10));  // the helper ends this process
+        LOGE("relaunch: the restart did not end this process");
+    } else {
+        LOGE("relaunch: the restart could not be asked for");
+    }
+    logx::Flush();
+    std::_Exit(0);
+}
+#else
 // the process replaces itself, so whoever waits for it (a terminal, RecompLauncher) keeps waiting for the same one;
 // the environment, with the folders the first-start driver chose, goes along. Linux builds only the one image, so exe
 // is this program, whatever its file is called by now
@@ -290,6 +338,7 @@ void Relaunch(const char* exe) {
     logx::Flush();
     std::_Exit(1);
 }
+#endif
 #else
 std::wstring HandoverEvent(unsigned long process) {
     return L"Local\\" + std::wstring(app::kGame.name) + L"Handover-" + std::to_wstring(process);
