@@ -1,6 +1,7 @@
 // Linux milestone M0: the host side without a window, settings file or Windows shell. Settings are their defaults,
 // the game comes from the command line, the run folder is the working folder. Shaped after falk/crimson-skies-hrr-nx
 // (MIT) sdk/harness/app_headless.cpp.
+#include <cstring>
 #include <unistd.h>
 
 #include <algorithm>
@@ -29,7 +30,7 @@ Settings& Get() {
     static Settings s;
     return s;
 }
-// of settings.toml, Linux honours render_percent and the game's on/off options so far
+// of settings.toml, Linux honours render_percent, original_aspect, game_fps and the game's on/off options so far
 void Load() {
     const std::filesystem::path file = linuxpaths::ConfigDir() / "settings.toml";
     std::error_code ec;
@@ -38,8 +39,11 @@ void Load() {
         const toml::table t = toml::parse_file(file.string());
         if (auto v = t["render_percent"].value<int64_t>())
             Get().render_percent = uint32_t(std::clamp<int64_t>(*v, 20, 300));
-        for (const Option& o : kGame.options)
+        Get().original_aspect = t["original_aspect"].value_or(Get().original_aspect);
+        for (const Option& o : kGame.options) {
             if (o.flag) *o.flag = t[o.key].value_or(*o.flag);
+            else if (!std::strcmp(o.key, "game_fps")) *o.value = t[o.key].value_or(*o.value);
+        }
     } catch (const toml::parse_error& e) {
         LOGE("settings: %s not read: %s", file.string().c_str(), std::string(e.description()).c_str());
     }
@@ -90,9 +94,10 @@ float RenderScale(uint32_t guest_height) {
     return std::max(used * (Get().render_percent / 100.0f) / guest_height, 0.1f);
 }
 #endif
-bool Widescreen() { return true; }
-float PresentAspect() { return 16.0f / 9.0f; }
-float FrameAspect() { return 16.0f / 9.0f; }
+// original_aspect: the console is told of a 4:3 TV and the picture is presented 4:3, as on Windows
+bool Widescreen() { return !Get().original_aspect; }
+float PresentAspect() { return Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f; }
+float FrameAspect() { return PresentAspect(); }
 const char* StereoModeName(uint32_t) { return "off"; }
 Renderer DefaultRenderer() { return Renderer::Vulkan; }
 

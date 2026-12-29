@@ -34,24 +34,41 @@ std::atomic<bool> g_signal{false};
 static_assert(std::atomic<bool>::is_always_lock_free, "signal flag must be lock-free");
 void OnSignal(int) { g_signal.store(true); }
 
-// --<key>, --<key>=1 or --<key>=0 for the game's on/off options (GameInfo::options)
-bool SetOption(const char* arg) {
-    if (std::strncmp(arg, "--", 2)) return false;
+// "<key>", "<key>=1" or "<key>=0" sets an on/off switch
+bool SetFlag(const char* text, const char* key, bool& flag) {
+    const size_t n = std::strlen(key);
+    if (std::strncmp(text, key, n)) return false;
+    const char* rest = text + n;
+    if (!*rest || !std::strcmp(rest, "=1")) flag = true;
+    else if (!std::strcmp(rest, "=0")) flag = false;
+    else return false;
+    return true;
+}
+
+// the game's on/off options (GameInfo::options), original_aspect, and game_fps=<number>
+bool SetKey(const char* text) {
+    if (SetFlag(text, "original_aspect", app::Get().original_aspect)) return true;
     for (const app::Option& o : app::kGame.options) {
-        const size_t n = std::strlen(o.key);
-        if (!o.flag || std::strncmp(arg + 2, o.key, n)) continue;
-        const char* rest = arg + 2 + n;
-        if (!*rest || !std::strcmp(rest, "=1")) *o.flag = true;
-        else if (!std::strcmp(rest, "=0")) *o.flag = false;
-        else continue;
-        return true;
+        if (o.flag) {
+            if (SetFlag(text, o.key, *o.flag)) return true;
+        } else if (!std::strcmp(o.key, "game_fps") && !std::strncmp(text, "game_fps=", 9)) {
+            uint32_t v = 0;
+            const char* end = text + std::strlen(text);
+            const auto [stop, error] = std::from_chars(text + 9, end, v);
+            if (error != std::errc() || stop != end) return false;
+            *o.value = v;
+            return true;
+        }
     }
     return false;
 }
 
+// the same as --<key>... on the command line
+bool SetOption(const char* arg) { return !std::strncmp(arg, "--", 2) && SetKey(arg + 2); }
+
 int UnknownOption(const char* arg) {
     std::fprintf(stderr, "unknown option or missing value: %s\noptions: --seconds N, --renderer null|vulkan, "
-                         "--audio null|sdl, --render-percent N", arg);
+                         "--audio null|sdl, --render-percent N, --original_aspect[=0|1], --game_fps=N", arg);
     for (const app::Option& o : app::kGame.options)
         if (o.flag) std::fprintf(stderr, ", --%s[=0|1]", o.key);
     std::fprintf(stderr, "\n");
@@ -85,7 +102,7 @@ int main(int argc, char** argv) {
     const char* renderer = std::getenv("XBE_RENDERER");
     if (!renderer) renderer = "vulkan";  // --renderer null: a headless run
     const char* audio_out = nullptr;
-    std::vector<std::string> options;  // --option key=0|1: a game switch, over the settings file
+    std::vector<std::string> options;  // --option key=value: what --key=value takes, over the settings file
     for (int i = 1; i < argc; i++) {
         if (!std::strcmp(argv[i], "--seconds") && i + 1 < argc && std::isdigit(uint8_t(argv[i + 1][0])))
             seconds = std::atoi(argv[++i]);
@@ -147,10 +164,7 @@ int main(int argc, char** argv) {
 #else
     app::Load();
 #endif
-    for (const std::string& option : options)
-        for (const app::Option& o : app::kGame.options)
-            if (o.flag && (option == std::string(o.key) + "=1" || option == std::string(o.key) + "=0"))
-                *o.flag = option.back() == '1';
+    for (const std::string& option : options) SetKey(option.c_str());
     // the command line wins
     if (render_percent) app::Get().render_percent = uint32_t(render_percent);
     for (int i = 1; i < argc; i++) SetOption(argv[i]);
