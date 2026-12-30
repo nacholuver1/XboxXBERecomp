@@ -44,6 +44,11 @@ bool Open(uint32_t width, uint32_t height, const char* title) {
 #ifdef __APPLE__
     SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, VulkanLibrary().c_str());
 #endif
+#ifdef __ANDROID__
+    // the poll sentinel wakes SDL_WaitEventTimeout itself, which then spins a full core for the whole timeout
+    // (SDL issue 16713, in the 3.4.16 we build with)
+    SDL_SetHint(SDL_HINT_POLL_SENTINEL, "0");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         LOGE("window: SDL_Init failed: %s", SDL_GetError());
         return false;

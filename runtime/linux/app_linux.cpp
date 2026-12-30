@@ -143,16 +143,35 @@ std::recursive_mutex& UiLock() {
     return m;
 }
 
-// XBE_PACE=1 presents at 60 Hz, for menus whose idle timers count frames; else as fast as the game runs
+// the game's own frame rate (its game_fps option, clamped as the game clamps it), 0 where a game has none
+static uint32_t GameFps() {
+    for (const Option& o : kGame.options)
+        if (!o.flag && !std::strcmp(o.key, "game_fps")) return std::clamp<uint32_t>(*o.value, 30, 240);
+    return 0;
+}
+
+// Holds presents to the game's game_fps (fps_cap for a game without one), sleeping to a deadline as Windows does:
+// without it the game's own frame gate spins on the clock for the rest of every frame (a full core, a phone's battery).
+// XBE_PACE=1 holds 60 whatever the cap; XBE_PACE=0 does not hold at all (measurements, headless runs).
 void Pace() {
-    static const bool pace = [] {
+    static const char pace = [] {
         const char* e = std::getenv("XBE_PACE");
-        return e && *e == '1';
+        return e && *e ? *e : '\0';
     }();
-    if (!pace) return;
+    if (pace == '0') return;
+    uint32_t cap = Get().fps_cap;
+    if (cap && cap != kFpsCapRefresh) {
+        // the game leaves fps_cap at 60 for rates below it: a deadline every 16.7 ms would never be ahead of a game that runs 30
+        if (const uint32_t fps = GameFps()) cap = std::min(cap, fps);
+    }
+    if (pace == '1') cap = 60;
+    if (!cap || cap == kFpsCapRefresh) return;  // unlimited, or left to the display's vsync
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
-    next = std::max(next + std::chrono::microseconds(16667), clock::now() - std::chrono::milliseconds(50));
+    const auto period = std::chrono::duration_cast<clock::duration>(std::chrono::nanoseconds(1000000000ull / cap));
+    const auto now = clock::now();
+    next += period;
+    if (next < now - period) next = now;  // late by more than a frame (loading, the app was away): no catching up
     std::this_thread::sleep_until(next);
 }
 void WaitForFocus() {}
